@@ -45,8 +45,10 @@ import json
 import os
 import re
 import shutil
+import queue
 import subprocess
 import sys
+import threading
 import tempfile
 import time
 import zipfile
@@ -395,22 +397,81 @@ def _run_engine(cmd, workdir, emit, psi_key, env_extra=None,
         env.update(env_extra)
     proc = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, env=env)
+    # Reader thread + deadline: checking the clock only between stdout
+    # lines never fires while the engine is stuck in a silent HEAD
+    # phase, so the old guard could not stop the 300s platform kill.
+    lines_q = queue.Queue()
+
+    def _reader():
+        try:
+            for line in proc.stdout:
+                lines_q.put(line.rstrip())
+        except Exception:
+            pass
+        lines_q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    deadline = started + timeout_s if timeout_s else None
+    timed_out = False
     try:
-        for line in proc.stdout:
-            line = line.rstrip()
+        while True:
+            wait_s = 5.0
+            if deadline:
+                wait_s = min(wait_s, max(0.1, deadline - time.time()))
+            try:
+                line = lines_q.get(timeout=wait_s)
+            except queue.Empty:
+                line = ""
+                if deadline and time.time() > deadline:
+                    timed_out = True
+                    proc.kill()
+                    emit({"log": "Analyze time budget sesh, engine "
+                                 "thamano holo (checkpoint save ache)"})
+                    break
+                continue
+            if line is None:
+                break
             if psi_key and psi_key in line:
                 line = line.replace(psi_key, "***")
             emit({"log": line})
-            if timeout_s and time.time() - started > timeout_s:
-                proc.kill()
-                emit({"log": "Analyze time budget sesh, engine thamano holo"})
-                break
-        proc.wait()
+        proc.wait(timeout=10)
     except Exception:
         proc.kill()
         raise
+    if timed_out:
+        return -9, round(time.time() - started, 1)
     return proc.returncode, round(time.time() - started, 1)
 
+
+
+def _head_norm(u):
+    """Mirror engine _head_norm: scheme/trailing-slash insensitive."""
+    p = urlparse(u or "")
+    return (p.netloc.lower() + (p.path.rstrip("/") or "/") +
+            (("?" + p.query) if p.query else ""))
+
+
+def required_head_urls(records):
+    """Exact set engine analyze will HEAD-check: internal targets not
+    known-200 + all external + all image srcs. Server-side derivation
+    so a stale/partial browser head queue can never strand analyze in
+    an unbounded live HEAD loop (colorofshoes 2026-12-22)."""
+    known_ok = {audit_engine.norm_url(r["url"]) for r in records
+                if r.get("status") == 200 and r.get("url")}
+    required = []
+    seen = set()
+    for r in records:
+        for t in r.get("_internal") or []:
+            if audit_engine.norm_url(t) not in known_ok and t not in seen:
+                seen.add(t); required.append(t)
+        for t in r.get("_external") or []:
+            if t not in seen:
+                seen.add(t); required.append(t)
+        for img in r.get("_images") or []:
+            src = img.get("src")
+            if src and src not in seen:
+                seen.add(src); required.append(src)
+    return required
 
 # ----------------------------------------------------------------- analyze
 def analyze(req, emit):
@@ -456,12 +517,36 @@ def analyze(req, emit):
             path = chunk_dir / f"chunk_{idx // chunk_size + 1:03d}.json.gz"
             with gzip.open(path, "wb") as f:
                 f.write(data)
+        head_results = req.get("head_results") or {}
+        # Self-heal: if the browser head queue missed URLs the engine
+        # will check, ask for exactly those instead of live-HEADing
+        # them unbounded inside analyze (the 2026-12-22 loop). Old
+        # checkpoints resume fine: missing is derived from records.
+        required = required_head_urls(ordered)
+        have_norm = {_head_norm(u) for u in head_results}
+        missing_head = [u for u in required
+                        if u not in head_results
+                        and _head_norm(u) not in have_norm]
+        if missing_head and not req.get("allow_partial_head"):
+            emit({"log": f"HEAD check baki: {len(missing_head)} URL "
+                         "age check hoyni, ogulo chunk-e check kore "
+                         "tarpor analysis hobe"})
+            emit({"done": False, "mode": "analyze", "retryable": True,
+                  "missing_head_urls": missing_head[:2000],
+                  "missing_head_count": len(missing_head),
+                  "error": "HEAD check baki ache, auto complete hobe"})
+            return
         cmd = [sys.executable, "-u", str(engine), "--resume",
                str(chunk_dir), "--chunk-size", str(chunk_size)]
+        if req.get("reduced_checks"):
+            cmd += ["--skip-external", "--skip-images"]
+            emit({"log": "Reduced mode: external/chobi check skip, "
+                         "baki analysis puro hobe"})
         opt_cmd, psi_key = _option_args(req, workdir)
         cmd += opt_cmd
-        env_extra = {}
-        head_results = req.get("head_results") or {}
+        # Hard HEAD budget inside analyze: worst case partial, never
+        # a platform timeout loop.
+        env_extra = {"AUDIT_HEAD_BUDGET_S": "120"}
         if head_results:
             cache_file = workdir / "head_cache.json"
             cache_file.write_text(json.dumps(head_results),
@@ -472,9 +557,10 @@ def analyze(req, emit):
         emit({"log": f"[Step 5/6] Combine: {len(ordered)} page miliye "
                      "global analysis cholche..."})
         rc, elapsed = _run_engine(cmd, workdir, emit, psi_key,
-                                  env_extra=env_extra, timeout_s=265)
+                                  env_extra=env_extra, timeout_s=240)
         if rc != 0:
             emit({"done": False, "mode": "analyze", "retryable": True,
+                  "analyze_timeout": rc == -9,
                   "error": "Analyze shesh hoyni, checkpoint theke abar "
                            "try hobe", "elapsed_s": elapsed})
             return
@@ -511,7 +597,8 @@ def run_audit(req, emit):
             cmd += ["--compare", competitor]
         opt_cmd, psi_key = _option_args(req, workdir)
         cmd += opt_cmd
-        rc, elapsed = _run_engine(cmd, workdir, emit, psi_key)
+        rc, elapsed = _run_engine(cmd, workdir, emit, psi_key,
+                                  timeout_s=270)
         if rc != 0:
             emit({"done": False,
                   "error": "Audit shesh hoyni, uporer log dekho",

@@ -186,6 +186,20 @@ def head_info(url, retries=2):
 
 
 _HEAD_CACHE = None
+_HEAD_CACHE_NORM = {}
+HEAD_SKIPPED = set()   # time budget-e skip howa URL (partial check)
+
+
+def _head_norm(u):
+    """Scheme/trailing-slash insensitive cache key: dashboard head_chunk
+    ek scheme-e check kore thakle analyze onno scheme-e chaileo hit hobe
+    (colorofshoes analyze-loop, 2026-12-22). Query rakha hoy (image)."""
+    try:
+        p = urllib.parse.urlparse(u)
+        return (p.netloc.lower() + (p.path.rstrip("/") or "/") +
+                (("?" + p.query) if p.query else ""))
+    except Exception:
+        return u
 
 
 def _head_cache():
@@ -193,35 +207,90 @@ def _head_cache():
     kora HEAD result ney (dashboard chunked mode: head_chunk diye agei
     check kore analyze-e pathay, jate combine step 5-min limit-e na
     atke). Cache-e na thaka URL normal check hoy."""
-    global _HEAD_CACHE
+    global _HEAD_CACHE, _HEAD_CACHE_NORM
     if _HEAD_CACHE is None:
         _HEAD_CACHE = {}
+        _HEAD_CACHE_NORM = {}
         path = os.environ.get("AUDIT_HEAD_CACHE")
         if path:
             try:
                 raw = json.loads(Path(path).read_text(encoding="utf-8"))
-                _HEAD_CACHE = {u: (int(v[0]), int(v[1] or 0), v[2] or u)
-                               for u, v in raw.items()}
+                for u, v in raw.items():
+                    try:
+                        res = (int(v[0]), int(v[1] or 0), v[2] or u)
+                    except Exception:
+                        continue
+                    _HEAD_CACHE[u] = res
+                    _HEAD_CACHE_NORM.setdefault(_head_norm(u), res)
             except Exception:
                 _HEAD_CACHE = {}
+                _HEAD_CACHE_NORM = {}
     return _HEAD_CACHE
 
 
-def parallel_head(urls, workers=8):
+def parallel_head(urls, workers=8, budget_s=None):
+    """HEAD check parallel. AUDIT_HEAD_BUDGET_S (ba budget_s) thakle
+    budget sesh hole baki URL status -1 (skipped/partial) diye ferot
+    jay — analyze kokhono unbounded HEAD-e atke timeout loop-e porbe
+    na. Skipped URL broken hisebe gonona hoy na, summary-te PARTIAL
+    note ashe."""
     out = {}
     if not urls:
         return out
     cache = _head_cache()
     todo = []
     for url in urls:
-        if url in cache:
-            out[url] = cache[url]
+        hit = cache.get(url) or _HEAD_CACHE_NORM.get(_head_norm(url))
+        if hit is not None:
+            out[url] = hit
         else:
             todo.append(url)
-    if todo:
+    if cache:
+        print(f"HEAD check: {len(urls)} URL, cache hit "
+              f"{len(urls) - len(todo)}, live check {len(todo)}",
+              flush=True)
+    if not todo:
+        return out
+    if budget_s is None:
+        try:
+            budget_s = float(os.environ.get("AUDIT_HEAD_BUDGET_S") or 0)
+        except ValueError:
+            budget_s = 0
+    if not budget_s:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             for url, res in zip(todo, ex.map(head_info, todo)):
                 out[url] = res
+        return out
+    from concurrent.futures import wait, FIRST_COMPLETED
+    deadline = time.time() + budget_s
+    ex = ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = {ex.submit(head_info, u): u for u in todo}
+        pending = set(futures)
+        while pending:
+            timeout = deadline - time.time()
+            if timeout <= 0:
+                break
+            done, pending = wait(pending, timeout=timeout,
+                                 return_when=FIRST_COMPLETED)
+            if not done:
+                break
+            for fut in done:
+                u = futures[fut]
+                try:
+                    out[u] = fut.result()
+                except Exception:
+                    out[u] = (0, 0, u)
+        for fut in pending:
+            u = futures[fut]
+            out[u] = (-1, 0, u)   # skipped: time budget sesh
+            HEAD_SKIPPED.add(u)
+        if pending:
+            print(f"HEAD time budget ({budget_s:.0f}s) sesh: "
+                  f"{len(pending)} URL check skip holo (partial), "
+                  "broken hisebe dhora hobe na", flush=True)
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     return out
 
 
@@ -1929,7 +1998,7 @@ def run_audit(args):
         to_check = [u for u in link_sources if norm_url(u) not in known_ok]
         print(f"\n[Step 3/6] Broken link check: {len(to_check)} internal URL...")
         for u, (st, _, _) in parallel_head(to_check, workers).items():
-            if st != 200:
+            if st != 200 and st != -1:  # -1 = budget skip, broken na
                 broken_internal.append({
                     "broken_url": u, "status": st,
                     "linked_from_count": len(link_sources[u]),
@@ -1937,7 +2006,7 @@ def run_audit(args):
     if not args.skip_external and ext_sources:
         print(f"[Step 3/6] External link check: {len(ext_sources)} URL...")
         for u, (st, _, _) in parallel_head(list(ext_sources), workers).items():
-            if st not in (200, 403, 429):  # 403/429 = bot-block, vanga nao hote pare
+            if st not in (200, 403, 429, -1):  # 403/429 bot-block, -1 budget skip
                 broken_external.append({
                     "broken_url": u, "status": st,
                     "linked_from_count": len(ext_sources[u]),
@@ -1950,7 +2019,7 @@ def run_audit(args):
             for img in p["_images"]:
                 st, size, _ = info.get(img["src"], (0, 0, ""))
                 problems = []
-                if st != 200:
+                if st != 200 and st != -1:
                     problems.append(f"vanga chobi (HTTP {st})")
                 if size > 500_000:
                     problems.append(f"boro chobi {size // 1024}KB")
@@ -2152,6 +2221,15 @@ def run_audit(args):
         f"Link suggestion: {len(suggestions)} | Chobir somossa: {len(image_rows)}",
         f"Sitemap mismatch: {len(mismatch)}",
     ]
+    if HEAD_SKIPPED:
+        lines.append(f"PARTIAL CHECK: {len(HEAD_SKIPPED)} URL-er "
+                     "HEAD check time budget-e skip hoyeche "
+                     "(broken/image hisab angshik, baki sob check "
+                     "puro). Abar audit chalale ogulo check hobe.")
+    if getattr(args, "skip_external", False) or getattr(args, "skip_images", False):
+        lines.append("PARTIAL CHECK: external link / chobi check "
+                     "reduced mode-e skip hoyeche (analyze timeout "
+                     "erate). Baki sob check puro.")
     if args.limit:
         lines.append("NOTE: --limit mode, tai orphan/hub/depth hisab angshik "
                      "(puro site na dekhle sothik hoy na)")
