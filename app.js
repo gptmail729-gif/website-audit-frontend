@@ -209,6 +209,14 @@ function deriveHeadQueue(records) {
   }
   return [...queue];
 }
+// Resume-safe: always union the saved queue with a fresh derivation
+// from records, so URLs a stale queue missed still get HEAD-checked
+// before analyze (old checkpoints keep working, format unchanged).
+function mergeHeadQueue(savedQueue, records) {
+  const merged = new Set(savedQueue || []);
+  for (const u of deriveHeadQueue(records || [])) merged.add(u);
+  return [...merged];
+}
 function checkpointSummary(cp) {
   const jobs = cp.jobs || [];
   const job = jobs[Math.min(cp.jobIndex || 0, jobs.length - 1)] || {};
@@ -223,7 +231,8 @@ if (typeof module !== "undefined" && module.exports) {
     estimateEtaSec, slimSnapshot, parseFixQueueCount, compareSnapshots,
     CHUNK_THRESHOLD, AUTO_RETRY_MAX, shrinkChunkSize, adaptChunkSize,
     retryDelaySec, shouldAutoRetry, makeJob, makeCheckpoint,
-    remainingUrls, applyCrawlResult, deriveHeadQueue, checkpointSummary };
+    remainingUrls, applyCrawlResult, deriveHeadQueue,
+    mergeHeadQueue, checkpointSummary };
 }
 
 /* ---------- browser UI ---------- */
@@ -716,6 +725,7 @@ if (typeof document !== "undefined") {
     if (!final.done) {
       const e = new Error(final.error || "Audit ব্যর্থ হয়েছে, log দেখো");
       e.retryable = !!final.retryable;
+      e.final = final;
       throw e;
     }
     return final;
@@ -798,11 +808,11 @@ if (typeof document !== "undefined") {
       }
 
       // head-check phase (broken internal/external + images)
-      if (!job.headQueue) {
-        job.headQueue = deriveHeadQueue(job.records);
-        job.headResults = job.headResults || {};
-        await cpSave(cp);
-      }
+      // Union with fresh derivation: a checkpoint saved by older
+      // code (or before late records) cannot strand analyze.
+      job.headQueue = mergeHeadQueue(job.headQueue, job.records);
+      job.headResults = job.headResults || {};
+      await cpSave(cp);
       let headLeft = job.headQueue.filter((u) => !(u in job.headResults));
       while (headLeft.length) {
         const batch = headLeft.slice(0, job.headBatch || 250);
@@ -820,19 +830,64 @@ if (typeof document !== "undefined") {
         if (stopRequested) throw new Error("__STOPPED__");
       }
 
-      // analyze / combine phase
+      // analyze / combine phase, with recovery instead of blind
+      // retry: missing HEAD URLs -> head_chunk them, then analyze;
+      // analyze timeout x2 -> one reduced-checks attempt; then stop
+      // to the manual banner (checkpoint preserved). Never loops.
       ui.phase(tag + "সব page মিলিয়ে analysis + report তৈরি হচ্ছে…", 5);
       ui.progress(total, total);
       const packed = await packRecords(job.records);
-      const final = await withAutoRetry("analysis", ui, null, () =>
-        apiCall({ mode: "analyze", site: job.site, plan: job.plan,
-                  ...packed, head_results: job.headResults,
-                  limit: cp.options.limit,
-                  pagespeed: cp.options.pagespeed,
-                  psi_key: $("psiKey").value.trim() || null,
-                  theme_ignore: cp.options.themeIgnore,
-                  history_snapshot: ji === 0 ? cp.historySnapshot : null,
-                  ignore_rules: cp.options.ignoreRules }, ui));
+      let final = null, analyzeTimeouts = 0, reduced = false;
+      for (let attempt = 0; attempt < 6 && !final; attempt++) {
+        try {
+          final = await apiCall({ mode: "analyze", site: job.site,
+            plan: job.plan, ...packed, head_results: job.headResults,
+            reduced_checks: reduced,
+            limit: cp.options.limit,
+            pagespeed: cp.options.pagespeed,
+            psi_key: $("psiKey").value.trim() || null,
+            theme_ignore: cp.options.themeIgnore,
+            history_snapshot: ji === 0 ? cp.historySnapshot : null,
+            ignore_rules: cp.options.ignoreRules }, ui);
+        } catch (e) {
+          const miss = e.final && e.final.missing_head_urls;
+          if (miss && miss.length) {
+            ui.log("HEAD check বাকি " + miss.length +
+                   " URL — chunk-এ check করে আবার analysis হবে");
+            let left = miss.filter((u) => !(u in job.headResults));
+            while (left.length) {
+              const batch = left.slice(0, job.headBatch || 250);
+              const hf = await withAutoRetry("link/image check", ui,
+                () => { job.headBatch = Math.max(25,
+                          Math.floor((job.headBatch || 250) / 2)); },
+                () => apiCall({ mode: "head_chunk", urls: batch,
+                                budget_s: 210 }, ui));
+              Object.assign(job.headResults, hf.results || {});
+              job.headQueue = mergeHeadQueue(job.headQueue, job.records);
+              await cpSave(cp);
+              left = miss.filter((u) => !(u in job.headResults));
+              if (stopRequested) throw new Error("__STOPPED__");
+            }
+            continue;
+          }
+          const isTimeout = (e.final && e.final.analyze_timeout) ||
+                            /connection কেটে/.test(e.message || "");
+          if (isTimeout && !reduced) {
+            analyzeTimeouts += 1;
+            if (analyzeTimeouts >= 2) {
+              reduced = true;
+              ui.log("Analysis ২ বার timeout — এবার external/ছবি " +
+                     "check বাদ দিয়ে (reduced) শেষ করা হবে");
+              continue;
+            }
+            ui.log("Analysis timeout — একবার আবার try হচ্ছে");
+            await sleep(5);
+            continue;
+          }
+          throw e;   // manual banner, checkpoint preserved
+        }
+      }
+      if (!final) throw new Error("Analysis বারবার আটকেছে");
       job.done = true;
       job.resultSummary = { health: final.health, summary: final.summary };
       await cpSave(cp);
