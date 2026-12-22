@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Website Audit — Shoe Match Toolkit</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="wrap">
+  <header>
+    <h1>🔍 Website Audit</h1>
+    <p class="sub">যেকোনো website-এর technical + SEO audit — link দাও, report নাও</p>
+    <p id="backendStatus" class="status-pill">Backend check হচ্ছে…</p>
+  </header>
+
+  <section class="card">
+    <label>Website link *
+      <input id="site" type="url" placeholder="https://shoematch.io" value="https://shoematch.io">
+    </label>
+    <label>Competitor link (optional — দিলে compare হবে)
+      <input id="competitor" type="url" placeholder="https://competitor.com">
+    </label>
+    <div class="row">
+      <label>কয়টা page (0 = সব page, unlimited)
+        <input id="limit" type="number" min="0" value="0">
+      </label>
+      <label class="check"><input id="themeIgnore" type="checkbox" checked>
+        Theme ignore (heading skip ভুয়া error বাদ)</label>
+    </div>
+    <div class="row">
+      <label class="check"><input id="pagespeed" type="checkbox">
+        PageSpeed check</label>
+      <label>PageSpeed API key (শুধু এই run-এর জন্য, save হয় না)
+        <input id="psiKey" type="password" autocomplete="off" placeholder="AIza…">
+      </label>
+    </div>
+    <details>
+      <summary>History compare + নিজের ignore rules (optional)</summary>
+      <label>আগের audit-এর history_snapshot.json
+        <input id="historyFile" type="file" accept=".json,application/json">
+      </label>
+      <label>Ignore rules (প্রতি লাইনে একটা, যেমন: all-pages: heading hierarchy*)
+        <textarea id="ignoreRules" rows="3" placeholder="# comment লাইন চলবে"></textarea>
+      </label>
+    </details>
+    <button id="runBtn">Audit শুরু করো</button>
+    <p id="msg" class="msg"></p>
+  </section>
+
+  <section class="card" id="logCard" hidden>
+    <h2>Live progress</h2>
+    <pre id="log"></pre>
+  </section>
+
+  <section class="card" id="resultCard" hidden>
+    <h2>Result</h2>
+    <div class="health"><span id="healthScore">–</span><small>/100 health score</small></div>
+    <pre id="summary"></pre>
+    <div class="actions">
+      <a id="openReport" class="btn" target="_blank" rel="noopener">📊 HTML report খোলো</a>
+      <a id="downloadZip" class="btn">⬇️ Report zip (HTML+Excel+PDF+CSV)</a>
+      <a id="downloadHistory" class="btn">⬇️ history_snapshot.json (পরেরবারের জন্য রেখে দাও)</a>
+    </div>
+  </section>
+
+  <footer>Backend: Render · Frontend: Vercel · Audit read-only, site-এ কিছু বদলায় না</footer>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  background:#0b1020;color:#e8ecf8}
+.wrap{max-width:860px;margin:0 auto;padding:20px 16px 40px}
+header{text-align:center;margin:18px 0 22px}
+h1{margin:0;font-size:2rem}
+.sub{color:#a9b4d6;margin:6px 0}
+.status-pill{display:inline-block;padding:4px 14px;border-radius:999px;
+  background:#1b2447;color:#a9b4d6;font-size:.85rem}
+.status-pill.ok{background:#123524;color:#7be2a8}
+.status-pill.bad{background:#3d1620;color:#ff9db0}
+.card{background:#131a33;border:1px solid #26315e;border-radius:16px;
+  padding:20px;margin-bottom:18px;box-shadow:0 8px 30px rgba(0,0,0,.35)}
+label{display:block;margin-bottom:14px;font-size:.92rem;color:#c6cfee}
+input[type=url],input[type=number],input[type=password],textarea{
+  width:100%;margin-top:6px;padding:12px;border-radius:10px;
+  border:1px solid #33407a;background:#0d1430;color:#fff;font-size:1rem}
+input[type=file]{margin-top:6px;color:#c6cfee}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:640px){.row{grid-template-columns:1fr}}
+.check{display:flex;align-items:center;gap:10px;padding-top:26px}
+.check input{width:20px;height:20px;accent-color:#6d5cff}
+details{margin-bottom:14px;color:#c6cfee}
+summary{cursor:pointer;margin-bottom:12px}
+button{width:100%;padding:15px;border:0;border-radius:12px;cursor:pointer;
+  background:linear-gradient(135deg,#6d5cff,#9b4dff);color:#fff;
+  font-size:1.1rem;font-weight:700}
+button:disabled{opacity:.5;cursor:wait}
+.msg{min-height:1.2em;color:#ffb3c1;text-align:center}
+pre{background:#0a0f24;border:1px solid #26315e;border-radius:10px;padding:14px;
+  overflow:auto;white-space:pre-wrap;word-break:break-word;
+  font-size:.82rem;line-height:1.5;max-height:420px}
+.health{text-align:center;margin:10px 0}
+.health span{font-size:3.4rem;font-weight:800;color:#7be2a8}
+.health small{display:block;color:#a9b4d6}
+.actions{display:grid;gap:10px;margin-top:14px}
+.btn{display:block;text-align:center;padding:13px;border-radius:10px;
+  background:#1b2447;color:#dbe4ff;text-decoration:none;font-weight:600;
+  border:1px solid #33407a}
+.btn:hover{background:#232f5c}
+footer{text-align:center;color:#7c88b3;font-size:.82rem}
