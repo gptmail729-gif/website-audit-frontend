@@ -12,13 +12,18 @@ Modes (req["mode"], default = single-shot, unchanged behaviour):
                -> {site, host, urls, total, sitemap_urls, robots_issues,
                   ai_bots, source}   (sitemap list; browser decides
                   single-shot vs chunked from total)
-  "crawl_chunk"{site, urls[], budget_s?, accept_gzip?}
+  "crawl_chunk"{site, urls[], budget_s?, accept_gzip?,
+                workers?, delay?, gentle?}
                -> {records | records_gzip_b64, remaining_urls,
-                  done_count, elapsed_s, retries, recovered}
+                  done_count, elapsed_s, retries, recovered,
+                  block_stats{blocked,total,rate}}
+               Gentle mode: workers<=3, delay>=0.7s/request, lomba
+               retry backoff (engine). Browser block rate dekhe
+               auto gentle chalu kore (202/403/429/503 >20%).
                Time-guarded: stops collecting after budget_s (default
                210, cap 240) and returns what finished + the rest, so a
                slow site can never eat the whole 300s function limit.
-  "head_chunk" {urls[], budget_s?}
+  "head_chunk" {urls[], budget_s?, workers?, delay?, gentle?}
                -> {results {url: [status, size, final]}, remaining_urls}
                Same time guard, for broken-link / image HEAD checks.
   "analyze"    {site, plan{urls,sitemap_urls,robots_issues,ai_bots},
@@ -87,6 +92,40 @@ def clean_url(raw):
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("Shudhu http/https website link cholbe")
     return url
+
+
+BLOCKED_STATUSES = {202, 403, 429, 503}
+
+
+def _gentle_params(req):
+    """(workers, delay, gentle) request theke, safe range-e clamp.
+    Gentle hole workers max 3, delay min 0.7s. Engine global gentle
+    flag-o set kore (retry backoff-er jonno); warm instance-e porer
+    request abar nijer flag set kore, tai leak hoy na."""
+    gentle = bool(req.get("gentle"))
+    try:
+        workers = int(req.get("workers") or WORKERS)
+    except (TypeError, ValueError):
+        workers = WORKERS
+    try:
+        delay = float(req.get("delay") or 0)
+    except (TypeError, ValueError):
+        delay = 0.0
+    workers = max(1, min(workers, WORKERS))
+    delay = max(0.0, min(delay, 2.0))
+    if gentle:
+        workers = min(workers, 3)
+        delay = max(delay, 0.7)
+    if audit_engine is not None:
+        audit_engine.set_gentle(gentle)
+    return workers, delay, gentle
+
+
+def _block_stats(statuses):
+    total = len(statuses)
+    blocked = sum(1 for st in statuses if st in BLOCKED_STATUSES)
+    return {"blocked": blocked, "total": total,
+            "rate": round(blocked / total, 3) if total else 0}
 
 
 def _budget(req):
@@ -223,11 +262,18 @@ def crawl_chunk(req, emit):
     deadline = started + budget
     with audit_engine._RETRY_LOCK:
         audit_engine.RETRY_STATS.update(retries=0, recovered=0)
+    workers, delay, gentle = _gentle_params(req)
+    if gentle:
+        emit({"log": "Gentle mode: dhire crawl cholche "
+                     f"({workers} worker, {delay}s delay)"})
+    def _one(u):
+        if delay:
+            time.sleep(delay)
+        return audit_engine.audit_page(u, host)
     records_by_idx = {}
-    ex = ThreadPoolExecutor(max_workers=WORKERS)
+    ex = ThreadPoolExecutor(max_workers=workers)
     try:
-        futures = {ex.submit(audit_engine.audit_page, u, host): i
-                   for i, u in enumerate(urls)}
+        futures = {ex.submit(_one, u): i for i, u in enumerate(urls)}
         pending = set(futures)
         while pending:
             timeout = deadline - time.time()
@@ -262,7 +308,8 @@ def crawl_chunk(req, emit):
                  f"{elapsed}s-e, baki {len(remaining)}"})
     out = {"done": True, "mode": "crawl_chunk",
            "remaining_urls": remaining, "done_count": len(records),
-           "elapsed_s": elapsed,
+           "elapsed_s": elapsed, "gentle": gentle,
+           "block_stats": _block_stats([r.get("status") for r in records]),
            "retries": audit_engine.RETRY_STATS["retries"],
            "recovered": audit_engine.RETRY_STATS["recovered"]}
     out.update(_pack_records(records, bool(req.get("accept_gzip"))))
@@ -278,10 +325,15 @@ def head_chunk(req, emit):
     budget = _budget(req)
     started = time.time()
     deadline = started + budget
+    workers, delay, gentle = _gentle_params(req)
+    def _one(u):
+        if delay:
+            time.sleep(delay)
+        return audit_engine.head_info(u)
     results = {}
-    ex = ThreadPoolExecutor(max_workers=WORKERS)
+    ex = ThreadPoolExecutor(max_workers=workers)
     try:
-        futures = {ex.submit(audit_engine.head_info, u): u for u in urls}
+        futures = {ex.submit(_one, u): u for u in urls}
         pending = set(futures)
         while pending:
             timeout = deadline - time.time()
@@ -305,7 +357,9 @@ def head_chunk(req, emit):
     emit({"log": f"HEAD check: {len(results)}/{len(urls)} URL holo "
                  f"{elapsed}s-e, baki {len(remaining)}"})
     return {"done": True, "mode": "head_chunk", "results": results,
-            "remaining_urls": remaining, "elapsed_s": elapsed}
+            "remaining_urls": remaining, "elapsed_s": elapsed,
+            "gentle": gentle,
+            "block_stats": _block_stats([v[0] for v in results.values()])}
 
 
 # ------------------------------------------------- shared report finalising
@@ -547,6 +601,8 @@ def analyze(req, emit):
         # Hard HEAD budget inside analyze: worst case partial, never
         # a platform timeout loop.
         env_extra = {"AUDIT_HEAD_BUDGET_S": "120"}
+        if req.get("gentle"):
+            env_extra["AUDIT_GENTLE"] = "1"
         if head_results:
             cache_file = workdir / "head_cache.json"
             cache_file.write_text(json.dumps(head_results),
@@ -593,6 +649,8 @@ def run_audit(req, emit):
         engine = workdir / "audit_engine.py"
         shutil.copyfile(ENGINE_SRC, engine)
         cmd = [sys.executable, "-u", str(engine), "--site", site]
+        if req.get("gentle"):
+            cmd.append("--gentle")
         if competitor:
             cmd += ["--compare", competitor]
         opt_cmd, psi_key = _option_args(req, workdir)

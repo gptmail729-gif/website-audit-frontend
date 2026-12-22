@@ -82,17 +82,33 @@ class _RedirectRecorder(urllib.request.HTTPRedirectHandler):
 # false "broken" komano. 404/410 kokhono retry hoy na.
 _RETRY_LOCK = threading.Lock()
 RETRY_STATS = {"retries": 0, "recovered": 0}
-RETRYABLE = {403, 429, 500, 502, 503, 504}
+RETRYABLE = {202, 403, 429, 500, 502, 503, 504}
+# Bot-protection / rate-limit status: page thik thakte pare, crawler-ke
+# atkeche. Broken/page-error hisebe gonona hobe na (gentle mode,
+# 2026-12-22 colorofshoes 503/202).
+BLOCKED_STATUSES = {202, 403, 429, 503}
+# Gentle mode: dhire crawl (kom worker, delay, lomba retry backoff).
+# CLI --gentle ba AUDIT_GENTLE=1 env, ba auto-detect-e chalu hoy.
+GENTLE = {"on": os.environ.get("AUDIT_GENTLE") == "1"}
+
+
+def set_gentle(on):
+    GENTLE["on"] = bool(on)
+    return GENTLE["on"]
 
 
 def _retry_wait(headers, attempt):
-    """Retry-After header thakle seta (max 10s), na hole 2s/5s backoff."""
+    """Retry-After header thakle seta (max 10s, gentle-e 30s), na hole
+    2s/5s backoff (gentle-e 5s/15s/30s)."""
+    cap = 20.0 if GENTLE["on"] else 10.0
     for k, v in (headers or {}).items():
         if k.lower() == "retry-after":
             try:
-                return min(max(float(v), 0.5), 10.0)
+                return min(max(float(v), 0.5), cap)
             except (TypeError, ValueError):
                 pass
+    if GENTLE["on"]:
+        return (4.0, 10.0, 20.0)[min(attempt, 2)]
     return (2.0, 5.0)[min(attempt, 1)]
 
 
@@ -119,9 +135,12 @@ def _fetch_once(url):
             f"{type(e).__name__}: {e}", rec.chain
 
 
-def fetch(url, retries=2):
-    """fetch + retry: 403/429/5xx ba network fail hole 2 bar abar try.
-    Sesh 403/429 ager motoi bot-block hisebe thake, broken na."""
+def fetch(url, retries=None):
+    """fetch + retry: 202/403/429/5xx ba network fail hole abar try
+    (2 bar, gentle-e lomba backoff-e; recheck pass-e arek sujog). Sesh status
+    BLOCKED_STATUSES-e thakle bot-protection, broken na."""
+    if retries is None:
+        retries = 2
     result = _fetch_once(url)
     for attempt in range(retries):
         status = result[0]
@@ -168,8 +187,11 @@ def _head_once(url):
         return 0, 0, url
 
 
-def head_info(url, retries=2):
-    """HEAD check + retry (403/429/5xx/timeout-e 2 bar abar)."""
+def head_info(url, retries=None):
+    """HEAD check + retry (202/403/429/5xx/timeout-e abar; gentle-e
+    lomba backoff)."""
+    if retries is None:
+        retries = 2
     status, size, final = _head_once(url)
     for attempt in range(retries):
         if status not in RETRYABLE and status != 0:
@@ -256,16 +278,22 @@ def parallel_head(urls, workers=8, budget_s=None):
             budget_s = float(os.environ.get("AUDIT_HEAD_BUDGET_S") or 0)
         except ValueError:
             budget_s = 0
+    if GENTLE["on"]:
+        workers = min(workers, 3)
+    def _head(u):
+        if GENTLE["on"]:
+            time.sleep(0.7)
+        return head_info(u)
     if not budget_s:
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for url, res in zip(todo, ex.map(head_info, todo)):
+            for url, res in zip(todo, ex.map(_head, todo)):
                 out[url] = res
         return out
     from concurrent.futures import wait, FIRST_COMPLETED
     deadline = time.time() + budget_s
     ex = ThreadPoolExecutor(max_workers=workers)
     try:
-        futures = {ex.submit(head_info, u): u for u in todo}
+        futures = {ex.submit(_head, u): u for u in todo}
         pending = set(futures)
         while pending:
             timeout = deadline - time.time()
@@ -588,12 +616,19 @@ def audit_page(url, site_host):
             "internal_links": 0, "body_internal_links": 0,
             "external_links": 0, "incoming_links": 0, "crawl_depth": "",
             "internal_pagerank": 0, "schema_types": "", "og_title": "",
-            "rule_violations": 0, "issues": "", "error": error if not status else "",
+            "rule_violations": 0, "issues": "", "bot_blocked": "",
+            "error": error if not status else "",
             "_internal": [], "_external": [], "_anchors": [],
             "_images": [], "_strong": [], "_text": "", "_meta_desc": "",
             "_headers": headers}
     if status != 200 or not body:
-        page["issues"] = f"HTTP {status}" if status else "FETCH FAILED"
+        if status in BLOCKED_STATUSES:
+            page["bot_blocked"] = "yes"
+            page["issues"] = (f"BOT-PROTECTION HTTP {status} "
+                              "(site protection-e atkeche, page thik "
+                              "thakte pare)")
+        else:
+            page["issues"] = f"HTTP {status}" if status else "FETCH FAILED"
         return page
 
     parser = PageParser()
@@ -1316,10 +1351,18 @@ def health_score(pages, broken_internal, sim_pairs, orphans,
                    and not any(match_ignore(rules, "all-pages", p["url"], pr)
                                for pr in probes))
 
+    blocked = sum(1 for p in pages if p["status"] in BLOCKED_STATUSES)
     errors = sum(1 for p in pages if p["status"] != 200
+                 and p["status"] not in BLOCKED_STATUSES
                  and not match_ignore(rules, "all-pages", p["url"],
                                       f"HTTP {p['status']}"))
     deduct(30 * errors / n, f"{errors} page error")
+    if blocked:
+        # Bot-protection health-e kata hoy na: page vanga na, crawler
+        # atkeche. Note thake jate score-er sima bojha jay.
+        notes.append(f"-0.0 {blocked} page bot-protection-e atkeche "
+                     "(202/403/429/503) - health-e kata hoy ni, "
+                     "kintu oi page-er data paowa jay ni")
     deduct(min(15, 2 * len(broken_internal)), f"{len(broken_internal)} broken internal link")
     deduct(10 * len(orphans) / n, f"{len(orphans)} orphan page")
     for label, pred, weight, probes in [
@@ -1639,6 +1682,7 @@ def compare_history(previous, records, score, pages_checked, limit):
 
 # Fix queue: impact 0-100, beshi = age fix
 IMPACT_OVERRIDES = [
+    ("BOT-PROTECTION", 30),
     ("HTTP 404", 100), ("HTTP 5", 100), ("FETCH FAILED", 100),
     ("NOINDEX", 90), ("SOFT 404", 90), ("canonical", 80),
     ("title missing", 80), ("meta description missing", 75),
@@ -1656,6 +1700,10 @@ MEDIUM_EFFORT = ("thin content", "NIYOM", "slow", "schema",
 
 def _page_action(issue, url):
     low = issue.lower()
+    if "bot-protection" in low:
+        return ("Page browser-e khule kina dekho; thik thakle hosting/"
+                "protection crawler atkacche - gentle mode-e abar audit "
+                "koro, protection rule-e crawler allow koro")
     if low.startswith("http") or "fetch failed" in low:
         return f"Page ta live koro ba sitemap/internal link theke soraw: {url}"
     if "noindex" in low:
@@ -1727,6 +1775,11 @@ def build_fix_queue(pages, broken_internal, broken_external, orphans,
             "link kora)", target=r["broken_url"],
             weight=r["linked_from_count"])
     for r in mismatch:
+        if "bot-protection" in r["problem"]:
+            add(30, "Sitemap mismatch", r["url"],
+                f"{r['problem']} - page thik thakte pare, gentle "
+                "mode-e recheck koro")
+            continue
         impact = 95 if "HTTP" in r["problem"] else 85
         add(impact, "Sitemap mismatch", r["url"],
             f"{r['problem']} - page live koro ba sitemap theke soraw")
@@ -1749,7 +1802,8 @@ def build_fix_queue(pages, broken_internal, broken_external, orphans,
             f"ba merge koro. Onno page: {b}", target=b, effort="medium")
     for p in pages:
         for issue in filter(None, p["issues"].split("; ")):
-            if issue.startswith("HTTP") and \
+            if (issue.startswith("HTTP") or
+                    issue.startswith("BOT-PROTECTION")) and \
                     any(m["url"] == p["url"] for m in mismatch):
                 continue  # sitemap mismatch hisebe upore ache
             impact = next((v for k, v in IMPACT_OVERRIDES
@@ -1808,30 +1862,88 @@ def build_fix_queue(pages, broken_internal, broken_external, orphans,
 
 # ------------------------------------------------- chunk crawl (Phase 2)
 def _crawl_pages(urls, host, workers, delay, label=""):
-    """Parallel page crawl, result sitemap order-ei (index diye bosano)."""
+    """Parallel page crawl, result sitemap order-ei (index diye bosano).
+    Gentle auto-detect: prothom wave-e >20% page 202/403/429/503 hole
+    baki crawl gentle mode-e (3 worker, 0.7s delay, lomba retry).
+    Fast site-e prothom wave-i shesh ba block kom, tai ager motoi."""
     pages = [None] * len(urls)
-    if workers == 1:
-        for i, url in enumerate(urls):
-            pages[i] = audit_page(url, host)
-            print(f"{label}[{i + 1}/{len(urls)}] "
-                  f"{'OK ' if not pages[i]['issues'] else '!! '}"
-                  f"{pages[i]['status']} {url}  {pages[i]['issues'][:110]}",
-                  flush=True)
-            time.sleep(delay)
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {ex.submit(audit_page, url, host): i
-                       for i, url in enumerate(urls)}
-            done = 0
-            for fut in as_completed(futures):
-                i = futures[fut]
-                pages[i] = fut.result()
-                done += 1
-                print(f"{label}[{done}/{len(urls)}] "
-                      f"{'OK ' if not pages[i]['issues'] else '!! '}"
-                      f"{pages[i]['status']} {urls[i]}  "
-                      f"{pages[i]['issues'][:110]}", flush=True)
+    if GENTLE["on"]:
+        workers = min(workers, 3)
+        delay = max(delay, 0.7)
+    done_total = 0
+    idx = 0
+    while idx < len(urls):
+        wave_size = len(urls) - idx if done_total else \
+            min(len(urls), max(workers * 3, 20))
+        wave = urls[idx:idx + wave_size]
+        if workers == 1:
+            for j, url in enumerate(wave):
+                pages[idx + j] = audit_page(url, host)
+                done_total += 1
+                print(f"{label}[{done_total}/{len(urls)}] "
+                      f"{'OK ' if not pages[idx + j]['issues'] else '!! '}"
+                      f"{pages[idx + j]['status']} {url}  "
+                      f"{pages[idx + j]['issues'][:110]}", flush=True)
+                time.sleep(delay)
+        else:
+            def _one(u):
+                if GENTLE["on"]:
+                    time.sleep(delay)
+                return audit_page(u, host)
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futures = {ex.submit(_one, url): idx + j
+                           for j, url in enumerate(wave)}
+                for fut in as_completed(futures):
+                    i = futures[fut]
+                    pages[i] = fut.result()
+                    done_total += 1
+                    print(f"{label}[{done_total}/{len(urls)}] "
+                          f"{'OK ' if not pages[i]['issues'] else '!! '}"
+                          f"{pages[i]['status']} {urls[i]}  "
+                          f"{pages[i]['issues'][:110]}", flush=True)
+        idx += wave_size
+        if idx < len(urls) and not GENTLE["on"]:
+            seen = [pg for pg in pages if pg is not None]
+            blocked = sum(1 for pg in seen
+                          if pg["status"] in BLOCKED_STATUSES)
+            if len(seen) >= 10 and blocked / len(seen) > 0.20:
+                set_gentle(True)
+                workers = min(workers, 3)
+                delay = max(delay, 0.7)
+                print(f"Site protection dicche ({blocked}/{len(seen)} "
+                      "page 202/403/429/503) - gentle mode-e dhire "
+                      "cholche (3 worker, delay soho)", flush=True)
     return pages
+
+
+def _recheck_blocked(pages, host):
+    """Bot-protection-e atka page ekbar dhire recheck (2 worker, delay).
+    Recover hole (200) record bodle jay. Returns (recovered, still)."""
+    blocked_idx = [i for i, pg in enumerate(pages)
+                   if pg["status"] in BLOCKED_STATUSES]
+    if not blocked_idx:
+        return 0, 0
+    was_gentle = GENTLE["on"]
+    set_gentle(True)
+    print(f"Bot-protection recheck: {len(blocked_idx)} page dhire "
+          "abar check korchi (2 worker)...", flush=True)
+    recovered = 0
+    try:
+        def _one(i):
+            time.sleep(0.7)
+            return i, audit_page(pages[i]["url"], host)
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            for i, fresh in ex.map(_one, blocked_idx):
+                if fresh["status"] == 200:
+                    pages[i] = fresh
+                    recovered += 1
+    finally:
+        set_gentle(was_gentle)
+    still = len(blocked_idx) - recovered
+    print(f"Recheck shesh: {recovered} page recover holo, {still} page "
+          "ekhono protection-e atka (broken na, alada hisab)",
+          flush=True)
+    return recovered, still
 
 
 def _save_chunk(path, pages):
@@ -1929,6 +2041,13 @@ def run_audit(args):
     with _RETRY_LOCK:
         RETRY_STATS.update(retries=0, recovered=0)
     workers = max(1, getattr(args, "workers", 8) or 8)
+    if getattr(args, "gentle", False):
+        set_gentle(True)
+    if GENTLE["on"]:
+        workers = min(workers, 3)
+        args.delay = max(getattr(args, "delay", 0.3), 0.7)
+        print("Gentle mode chalu: dhire crawl (kom worker, delay, "
+              "lomba retry) - dhiro/protected site-er jonno", flush=True)
     robots_issues, ai_bots, lastmod, sitemap_urls = [], [], {}, []
     resume_manifest = None
     if getattr(args, "resume", None):
@@ -1984,6 +2103,21 @@ def run_audit(args):
         urls = [p["url"] for p in pages]
     else:
         pages = _crawl_pages(urls, host, workers, args.delay)
+    # Purono checkpoint record-e bot_blocked field nao thakte pare:
+    # status dekhe sajiye ni, jate report/health sothik hoy.
+    for pg in pages:
+        if pg["status"] in BLOCKED_STATUSES:
+            pg["bot_blocked"] = "yes"
+            if pg.get("issues", "").startswith("HTTP "):
+                pg["issues"] = (f"BOT-PROTECTION HTTP {pg['status']} "
+                                "(site protection-e atkeche, page thik "
+                                "thakte pare)")
+        else:
+            pg.setdefault("bot_blocked", "")
+    # Recheck pass: resume/analyze path-e na (browser dashboard nije
+    # chunk-e recheck kore; analyze-e live crawl timeout loop banabe).
+    if not resume_manifest and not args.url:
+        _recheck_blocked(pages, host)
     link_sources, ext_sources = defaultdict(list), defaultdict(list)
     for url, page in zip(urls, pages):
         for t in set(page["_internal"]):
@@ -1998,7 +2132,9 @@ def run_audit(args):
         to_check = [u for u in link_sources if norm_url(u) not in known_ok]
         print(f"\n[Step 3/6] Broken link check: {len(to_check)} internal URL...")
         for u, (st, _, _) in parallel_head(to_check, workers).items():
-            if st != 200 and st != -1:  # -1 = budget skip, broken na
+            if st != 200 and st != -1 and st not in BLOCKED_STATUSES:
+                # -1 = budget skip, 202/403/429/503 = bot-protection;
+                # dutoi broken na
                 broken_internal.append({
                     "broken_url": u, "status": st,
                     "linked_from_count": len(link_sources[u]),
@@ -2006,7 +2142,8 @@ def run_audit(args):
     if not args.skip_external and ext_sources:
         print(f"[Step 3/6] External link check: {len(ext_sources)} URL...")
         for u, (st, _, _) in parallel_head(list(ext_sources), workers).items():
-            if st not in (200, 403, 429, -1):  # 403/429 bot-block, -1 budget skip
+            if st not in (200, -1) and st not in BLOCKED_STATUSES:
+                # bot-protection / budget skip broken na
                 broken_external.append({
                     "broken_url": u, "status": st,
                     "linked_from_count": len(ext_sources[u]),
@@ -2019,7 +2156,7 @@ def run_audit(args):
             for img in p["_images"]:
                 st, size, _ = info.get(img["src"], (0, 0, ""))
                 problems = []
-                if st != 200 and st != -1:
+                if st != 200 and st != -1 and st not in BLOCKED_STATUSES:
                     problems.append(f"vanga chobi (HTTP {st})")
                 if size > 500_000:
                     problems.append(f"boro chobi {size // 1024}KB")
@@ -2048,7 +2185,11 @@ def run_audit(args):
     mismatch = []
     sitemap_norm = {norm_url(u) for u in sitemap_urls}
     for p in pages:
-        if p["status"] != 200:
+        if p["status"] in BLOCKED_STATUSES:
+            mismatch.append({"url": p["url"], "problem":
+                             f"sitemap e ache kintu bot-protection-e "
+                             f"atkeche (HTTP {p['status']})"})
+        elif p["status"] != 200:
             mismatch.append({"url": p["url"], "problem": f"sitemap e ache kintu HTTP {p['status']}"})
         elif p["noindex"]:
             mismatch.append({"url": p["url"], "problem": "sitemap e ache kintu NOINDEX"})
@@ -2214,6 +2355,13 @@ def run_audit(args):
            if ignored_rows else "(ignore list chalu nai ba match nai)"),
         "",
         f"Broken internal: {len(broken_internal)} | Broken external: {len(broken_external)}",
+        (f"BOT-PROTECTION: {sum(1 for p in pages if p['status'] in BLOCKED_STATUSES)} "
+         "page site protection-e atkeche (202/403/429/503) - egulo "
+         "broken na, health-e kata hoy ni, kintu oi page-er bhetorer "
+         "data paowa jay ni. Browser-e khulle thik thakte pare; "
+         "gentle mode-e abar audit korle beshi data pawa jete pare."
+         if any(p["status"] in BLOCKED_STATUSES for p in pages) else
+         "BOT-PROTECTION: kono page atka pore ni"),
         f"Orphan page: {len(orphans)} | Duplicate title group: {dup_titles}",
         f"Similar content jora (30%+): {len(sim_pairs)} | "
         f"Cannibalization risk jora: {len(cannib)}",
@@ -2356,6 +2504,11 @@ def run_audit(args):
     if ssl_days is not None:
         notes.append(f"SSL certificate meyad baki: {ssl_days} din")
     notes.append(f"Fix queue: {len(fix_queue)} kaj (prothom 10 = ajker fix)")
+    _blocked_n = sum(1 for p in pages if p["status"] in BLOCKED_STATUSES)
+    if _blocked_n:
+        notes.append(f"Bot-protection: {_blocked_n} page atkeche "
+                     "(broken na, health-e kata hoy ni; gentle "
+                     "mode-e recheck koro)")
     notes.append("History: prothom audit, snapshot save holo"
                  if history_info["first_run"] else
                  f"History vs {history_info['previous_date']}: "
@@ -2995,6 +3148,11 @@ def main():
                     help="eksathe koyta page crawl hobe (default 8; "
                          "1 = ager sequential). Beshi dile site-e "
                          "chap barbe, 8-i nirapod")
+    ap.add_argument("--gentle", action="store_true",
+                    help="dhiro/protected site-er jonno gentle mode: "
+                         "3 worker, 0.7s delay, lomba retry backoff. "
+                         "Auto-detect-o ache: prothom wave-e >20% "
+                         "202/403/429/503 hole nijei chalu hoy")
     ap.add_argument("--keywords", help="keyword CSV, coverage check er jonno")
     ap.add_argument("--skip-images", action="store_true")
     ap.add_argument("--skip-external", action="store_true")
