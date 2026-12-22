@@ -1,1 +1,1 @@
-{"$schema":"https://openapi.vercel.sh/vercel.json","cleanUrls":true}
+{"functions":{"api/audit.py":{"includeFiles":"api/**","maxDuration":300}}}

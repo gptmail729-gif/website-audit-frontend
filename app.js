@@ -1,69 +1,26 @@
-// ============================================================
-// CONFIG: Render backend deploy-এর পর এখানে আসল URL বসাও
-// যেমন: "https://website-audit.onrender.com"  (শেষে / দিও না)
-// ============================================================
-const BACKEND_URL = "https://website-audit-7vg2.onrender.com";
-
-// Backend = Render FastAPI service. REST job API:
-//   GET  /                              health {ok, busy}
-//   POST /audit                         {site, competitor, limit,
-//                                        pagespeed, psi_key,
-//                                        theme_ignore, history_snapshot,
-//                                        ignore_rules} -> {job_id}
-//   GET  /audit/{id}                    status, log_tail, summary,
-//                                       health_score
-//   GET  /audit/{id}/report.html        premium HTML report
-//   GET  /audit/{id}/report.zip         HTML+Excel+PDF+CSV zip
-//   GET  /audit/{id}/history_snapshot.json
+// Vercel-only version: dashboard + Python audit function ek project-ei.
+// POST /api/audit -> NDJSON stream: {"log": ...} line, sheshe
+// {"done": true, health, summary, report_html, history_snapshot,
+//  zip_base64} ba {"done": false, "error": ...}.
+// Vercel free function max 300s (5 min) — boro site-e timeout hote pare.
 
 const $ = (id) => document.getElementById(id);
 const msg = (t) => { $("msg").textContent = t || ""; };
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const placeholder = () => BACKEND_URL.includes("YOUR-BACKEND");
-
-// Render free service ঘুমিয়ে থাকলে জাগতে ~১ মিনিট লাগে —
-// তাই status check ধৈর্য ধরে কয়েকবার retry করো।
-async function fetchBackend(path, opts = {}, { wake = false } = {}) {
-  const tries = wake ? 12 : 1;          // wake: ~২ মিনিট পর্যন্ত অপেক্ষা
-  let lastErr;
-  for (let i = 0; i < tries; i++) {
-    try {
-      const r = await fetch(BACKEND_URL + path,
-                            { ...opts, signal: AbortSignal.timeout(20000) });
-      if (r.status === 502 || r.status === 503) throw new Error("waking");
-      return r;
-    } catch (e) {
-      lastErr = e;
-      if (i < tries - 1) {
-        msg("Backend ঘুমিয়ে আছে, জাগানো হচ্ছে… Render free-তে ~১ মিনিট লাগতে পারে, অপেক্ষা করো");
-        await sleep(10000);
-      }
-    }
-  }
-  throw lastErr;
-}
 
 async function checkBackend() {
   const pill = $("backendStatus");
-  if (placeholder()) {
-    pill.textContent = "Backend URL বসানো হয়নি — app.js-এর BACKEND_URL-এ Render-এর link বসাও";
-    pill.className = "status-pill bad";
-    return;
-  }
   try {
-    const r = await fetchBackend("/");
+    const r = await fetch("/api/audit", { signal: AbortSignal.timeout(15000) });
     if (!r.ok) throw new Error("status " + r.status);
-    const d = await r.json();
-    pill.textContent = d.busy ? "Backend চালু ✅ (একটা audit চলছে)" : "Backend চালু ✅";
+    pill.textContent = "Audit engine চালু ✅ (Vercel function, max ৫ মিনিট/audit)";
     pill.className = "status-pill ok";
   } catch {
-    pill.textContent = "Backend ঘুমিয়ে আছে — Audit চাপলে জাগতে ~১ মিনিট লাগতে পারে";
+    pill.textContent = "Engine check হয়নি — Audit চেপে দেখো, প্রথমবার একটু সময় লাগতে পারে";
     pill.className = "status-pill bad";
   }
 }
 checkBackend();
 
-// history_snapshot.json ফাইল পড়ে JSON হিসেবে পাঠাও (upload endpoint নেই)
 async function readHistoryFile() {
   const f = $("historyFile").files[0];
   if (!f) return null;
@@ -74,18 +31,50 @@ async function readHistoryFile() {
   }
 }
 
+function b64ToBlob(b64, type) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type });
+}
+
+async function showResult(d) {
+  $("healthScore").textContent = d.health ?? "–";
+  $("summary").textContent = d.summary || "";
+  const zipBlob = b64ToBlob(d.zip_base64, "application/zip");
+  $("downloadZip").href = URL.createObjectURL(zipBlob);
+  $("downloadZip").download = "audit-report.zip";
+
+  let html = d.report_html;
+  if (!html && window.JSZip) {
+    // Boro report hole server HTML inline pathay na — zip theke ber koro
+    const zip = await JSZip.loadAsync(zipBlob);
+    const entry = zip.file("report.html");
+    if (entry) html = await entry.async("string");
+  }
+  if (html) {
+    $("openReport").href =
+      URL.createObjectURL(new Blob([html], { type: "text/html" }));
+  }
+  if (d.history_snapshot) {
+    $("downloadHistory").href = URL.createObjectURL(new Blob(
+      [JSON.stringify(d.history_snapshot, null, 2)],
+      { type: "application/json" }));
+    $("downloadHistory").download = "history_snapshot.json";
+  }
+  $("resultCard").hidden = false;
+  $("resultCard").scrollIntoView({ behavior: "smooth" });
+}
+
 $("runBtn").addEventListener("click", async () => {
   const site = $("site").value.trim();
   if (!site) { msg("আগে website link দাও"); return; }
-  if (placeholder()) {
-    msg("Backend URL এখনো বসানো হয়নি — app.js-এর BACKEND_URL-এ Render-এর link বসাও");
-    return;
-  }
   $("runBtn").disabled = true;
   $("resultCard").hidden = true;
   $("logCard").hidden = false;
-  $("log").textContent = "Backend জাগানো হচ্ছে (ঘুমিয়ে থাকলে ~১ মিনিট)…";
+  $("log").textContent = "Audit শুরু হচ্ছে…";
   msg("");
+  const startedAt = Date.now();
   try {
     const payload = {
       site,
@@ -97,50 +86,50 @@ $("runBtn").addEventListener("click", async () => {
       history_snapshot: await readHistoryFile(),
       ignore_rules: $("ignoreRules").value.trim() || null,
     };
-    const r = await fetchBackend("/audit", {
+    const r = await fetch("/api/audit", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    }, { wake: true });
-    msg("");
-    if (r.status === 429) {
-      const d = await r.json().catch(() => ({}));
-      throw new Error(d.message || "একটা audit already চলছে, একটু পরে আবার try করো");
-    }
-    if (!r.ok) {
-      const d = await r.json().catch(() => ({}));
-      throw new Error(d.detail || ("Backend error " + r.status));
-    }
-    const { job_id } = await r.json();
+    });
+    if (!r.ok || !r.body) throw new Error("Server error " + r.status);
 
-    // poll: শেষ না হওয়া পর্যন্ত প্রতি ৩ সেকেন্ডে status + live log
+    // NDJSON stream: line dhore dhore log, shesh line-e final result
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "", final = null;
+    const logLines = [];
     for (;;) {
-      await sleep(3000);
-      const sr = await fetchBackend(`/audit/${job_id}`);
-      if (!sr.ok) throw new Error("Job status পাওয়া গেল না (status " + sr.status + ") — server restart হয়ে থাকতে পারে, আবার try করো");
-      const s = await sr.json();
-      if (Array.isArray(s.log_tail) && s.log_tail.length) {
-        $("log").textContent = s.log_tail.join("\n");
-        $("log").scrollTop = $("log").scrollHeight;
-      }
-      if (s.status === "done") {
-        $("healthScore").textContent = s.health_score ?? "–";
-        $("summary").textContent = s.summary || "";
-        $("openReport").href = `${BACKEND_URL}/audit/${job_id}/report.html`;
-        $("downloadZip").href = `${BACKEND_URL}/audit/${job_id}/report.zip`;
-        $("downloadHistory").href = `${BACKEND_URL}/audit/${job_id}/history_snapshot.json`;
-        $("resultCard").hidden = false;
-        $("resultCard").scrollIntoView({ behavior: "smooth" });
-        break;
-      }
-      if (s.status === "error") {
-        throw new Error(s.error || "Audit ব্যর্থ হয়েছে, log দেখো");
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let obj;
+        try { obj = JSON.parse(line); } catch { continue; }
+        if (obj.log !== undefined) {
+          logLines.push(obj.log);
+          $("log").textContent = logLines.slice(-120).join("\n");
+          $("log").scrollTop = $("log").scrollHeight;
+        } else if (obj.done !== undefined) {
+          final = obj;
+        }
       }
     }
+    if (!final) {
+      const mins = Math.round((Date.now() - startedAt) / 60000);
+      throw new Error(
+        "Audit শেষ হওয়ার আগেই connection কেটে গেছে (" + mins + " মিনিট চলেছে)। " +
+        "Vercel free function-এর সীমা ৫ মিনিট — site বড় হলে page limit কমিয়ে " +
+        "আবার try করো, বা Render version-টা ব্যবহার করো।");
+    }
+    if (!final.done) throw new Error(final.error || "Audit ব্যর্থ হয়েছে, log দেখো");
+    await showResult(final);
   } catch (e) {
     msg(e.message || "কিছু একটা ভুল হয়েছে, আবার try করো");
   } finally {
     $("runBtn").disabled = false;
-    checkBackend();
   }
 });
