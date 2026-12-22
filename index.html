@@ -7,14 +7,27 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<div class="bg-orb orb1"></div><div class="bg-orb orb2"></div>
 <main class="wrap">
   <header>
-    <h1>🔍 Website Audit</h1>
+    <div class="logo">🔍</div>
+    <h1>Website Audit</h1>
     <p class="sub">যেকোনো website-এর technical + SEO audit — link দাও, report নাও</p>
     <p id="backendStatus" class="status-pill">Vercel-only version — backend alada nai</p>
   </header>
 
-  <section class="card">
+  <section class="card glass resume-banner" id="resumeBanner" hidden>
+    <h2>⏸️ আগের audit অসম্পূর্ণ আছে</h2>
+    <p id="resumeText"></p>
+    <p class="muted" id="resumeHint">কিছু না করলে <b id="resumeCountdown">৫</b> সেকেন্ডে নিজে থেকেই যেখান থেকে থেমেছিল সেখান থেকে চালু হবে। Audit চলার সময় এই tab খোলা রাখতে হবে — tab বন্ধ হলে কাজ থামবে, কিন্তু progress save থাকবে।</p>
+    <div class="stored-actions">
+      <button id="resumeNowBtn">▶️ এখনই চালু করো</button>
+      <button id="resumeStopBtn">✋ থামাও, নিজে চালু করবো</button>
+      <button id="resumeDiscardBtn">🗑️ বাদ দাও</button>
+    </div>
+  </section>
+
+  <section class="card glass">
     <label>Website link *
       <input id="site" type="url" placeholder="https://shoematch.io" value="https://shoematch.io">
     </label>
@@ -35,6 +48,10 @@
         <input id="psiKey" type="password" autocomplete="off" placeholder="AIza…">
       </label>
     </div>
+    <div id="pendingHistory" class="pending" hidden>
+      <span id="pendingHistoryText"></span>
+      <button type="button" id="clearPending" class="mini-btn">বাদ দাও</button>
+    </div>
     <details>
       <summary>History compare + নিজের ignore rules (optional)</summary>
       <label>আগের audit-এর history_snapshot.json
@@ -44,27 +61,78 @@
         <textarea id="ignoreRules" rows="3" placeholder="# comment লাইন চলবে"></textarea>
       </label>
     </details>
-    <button id="runBtn">Audit শুরু করো</button>
+    <button id="runBtn" class="run-btn"><span>Audit শুরু করো</span></button>
     <p id="msg" class="msg"></p>
   </section>
 
-  <section class="card" id="logCard" hidden>
-    <h2>Live progress</h2>
-    <pre id="log"></pre>
+  <section class="card glass" id="logCard" hidden>
+    <div class="progress-head">
+      <div>
+        <h2 id="phaseLabel">Audit চলছে…</h2>
+        <p id="progressMeta" class="muted">শুরু হচ্ছে…</p>
+      </div>
+      <div class="timer-box">
+        <div id="timer" class="timer">00:00</div>
+        <small>elapsed time</small>
+      </div>
+    </div>
+    <div class="progress-track"><div id="progressBar" class="progress-bar"></div></div>
+    <div class="progress-row">
+      <span id="progressPct">0%</span>
+      <span id="etaLabel"></span>
+    </div>
+    <div class="steps" id="steps">
+      <span data-step="1">Sitemap</span><span data-step="2">Page audit</span>
+      <span data-step="3">Links</span><span data-step="4">Images</span>
+      <span data-step="5">Analysis</span><span data-step="6">Report</span>
+    </div>
+    <p class="muted">💡 বড় site হলে audit নিজে থেকেই ভাগে ভাগে (chunk) চলবে, প্রতিটা ভাগ শেষে progress save হবে। Connection কাটলেও বা tab বন্ধ হলেও, আবার খুললে যেখান থেকে থেমেছিল সেখান থেকে নিজে থেকেই চালু হবে। Audit শেষ না হওয়া পর্যন্ত এই tab খোলা রাখো।</p>
+    <button id="stopBtn" class="mini-btn" hidden>✋ থামাও (progress save থাকবে)</button>
+    <details class="log-details"><summary>Live log দেখো</summary><pre id="log"></pre></details>
   </section>
 
-  <section class="card" id="resultCard" hidden>
+  <section class="card glass" id="resultCard" hidden>
     <h2>Result</h2>
-    <div class="health"><span id="healthScore">–</span><small>/100 health score</small></div>
+    <div class="gauge-wrap">
+      <svg class="gauge" viewBox="0 0 160 160" aria-label="Health score">
+        <circle class="gauge-bg" cx="80" cy="80" r="68"></circle>
+        <circle id="gaugeArc" class="gauge-arc" cx="80" cy="80" r="68"></circle>
+      </svg>
+      <div class="gauge-center"><span id="healthScore">–</span><small>/100 health</small></div>
+    </div>
+    <p id="resultMeta" class="muted center"></p>
     <pre id="summary"></pre>
     <div class="actions">
-      <a id="openReport" class="btn" target="_blank" rel="noopener">📊 HTML report খোলো</a>
+      <a id="openReport" class="btn primary" target="_blank" rel="noopener">📊 HTML report খোলো</a>
       <a id="downloadZip" class="btn">⬇️ Report zip (HTML+Excel+PDF+CSV)</a>
-      <a id="downloadHistory" class="btn">⬇️ history_snapshot.json (পরেরবারের জন্য রেখে দাও)</a>
+      <a id="downloadHistory" class="btn">⬇️ history_snapshot.json</a>
     </div>
   </section>
 
-  <footer>Dashboard + audit engine duitai Vercel-e · Audit read-only, site-এ কিছু বদলায় না</footer>
+  <section class="card glass" id="storedCard">
+    <h2>🕘 শেষ ২টা audit</h2>
+    <p class="muted">এই browser-এ save থাকে। Download করে রেখে পরে upload করলেও compare হবে।</p>
+    <div id="storedList" class="stored-list"></div>
+  </section>
+
+  <section class="card glass" id="compareCard">
+    <h2>⚖️ দুই audit compare</h2>
+    <p class="muted">Save করা audit বাছো, অথবা history file upload করো (upload থাকলে সেটাই নেবে)।</p>
+    <div class="row">
+      <label>আগের audit
+        <select id="compareOld"></select>
+        <input id="compareOldFile" type="file" accept=".json,application/json">
+      </label>
+      <label>নতুন audit
+        <select id="compareNew"></select>
+        <input id="compareNewFile" type="file" accept=".json,application/json">
+      </label>
+    </div>
+    <button id="compareBtn" class="run-btn secondary"><span>Compare করো</span></button>
+    <div id="compareResult" hidden></div>
+  </section>
+
+  <footer>Dashboard + audit engine দুটোই Vercel-এ · Audit read-only, site-এ কিছু বদলায় না</footer>
 </main>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script src="app.js"></script>

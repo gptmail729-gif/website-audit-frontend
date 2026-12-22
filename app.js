@@ -1,103 +1,698 @@
-// Vercel-only version: dashboard + Python audit function ek project-ei.
-// POST /api/audit -> NDJSON stream: {"log": ...} line, sheshe
-// {"done": true, health, summary, report_html, history_snapshot,
-//  zip_base64} ba {"done": false, "error": ...}.
-// Vercel free function max 300s (5 min) — boro site-e timeout hote pare.
+// Website Audit dashboard — Vercel-only (dashboard + Python function).
+// POST /api/audit -> NDJSON stream {"log":...} ... {"done":true,...}
+// Premium UI: elapsed timer, phase/progress from log lines, last-2
+// audits in localStorage, in-browser snapshot compare.
 
-const $ = (id) => document.getElementById(id);
-const msg = (t) => { $("msg").textContent = t || ""; };
+"use strict";
 
-async function checkBackend() {
-  const pill = $("backendStatus");
+/* ---------- pure helpers (node-testable) ---------- */
+
+function formatElapsed(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const m = String(Math.floor(sec / 60)).padStart(2, "0");
+  const s = String(sec % 60).padStart(2, "0");
+  return m + ":" + s;
+}
+
+const PHASES = {
+  1: { label: "Sitemap + robots খুঁজছি", base: 4 },
+  2: { label: "Page audit চলছে", base: 12 },
+  3: { label: "Broken link check চলছে", base: 68 },
+  4: { label: "ছবি check চলছে", base: 78 },
+  5: { label: "Internal linking + similarity analysis", base: 88 },
+  6: { label: "Report তৈরি হচ্ছে", base: 96 },
+};
+
+// Parse one engine log line -> progress info (null fields = unknown).
+// Engine lines: "[Step 2/6] Page audit: 242 page check korchi...",
+// "Sitemap e URL pelam: 242", "[Chunk 2/5] ... mot 100/242 hoyeche",
+// "[Step 3/6] Broken link check: 12 internal URL...", etc.
+function parseProgressLine(line) {
+  const out = { step: null, totalPages: null, donePages: null,
+                phase: null, basePct: null };
+  if (!line) return out;
+  let m = line.match(/\[Step (\d)\/6\]/);
+  if (m) {
+    out.step = parseInt(m[1], 10);
+    const p = PHASES[out.step];
+    if (p) { out.phase = p.label; out.basePct = p.base; }
+  }
+  m = line.match(/Sitemap e URL pelam:\s*(\d+)/) ||
+      line.match(/Crawl kore page pelam:\s*(\d+)/) ||
+      line.match(/Page audit:\s*(\d+) page/);
+  if (m) out.totalPages = parseInt(m[1], 10);
+  m = line.match(/mot (\d+)\/(\d+) hoyeche/) ||
+      line.match(/mot (\d+)\/(\d+)\)/);
+  if (m) {
+    out.donePages = parseInt(m[1], 10);
+    out.totalPages = parseInt(m[2], 10);
+    out.step = 2; out.phase = PHASES[2].label;
+  }
+  if (/FINAL RESULT/.test(line)) {
+    out.step = 6; out.phase = PHASES[6].label; out.basePct = 98;
+  }
+  return out;
+}
+
+// Overall % from phase + elapsed. Step 2 (crawl) is the long part:
+// estimate crawl duration at ~0.45s/page (242 pages ~60-110s live),
+// creep from 12% to 66% across it. Chunk lines give exact fraction.
+function estimateProgress(state, elapsedSec) {
+  const { step, totalPages, donePages } = state;
+  if (donePages != null && totalPages) {
+    return Math.min(66, 12 + 54 * (donePages / totalPages));
+  }
+  if (!step) return Math.min(4, elapsedSec / 5);
+  if (step === 2) {
+    const expected = Math.max(12, (totalPages || 100) * 0.45);
+    const frac = Math.min(1, elapsedSec / expected);
+    return 12 + 54 * frac;
+  }
+  const base = (PHASES[step] || {}).base ?? 50;
+  return Math.min(99, base + Math.min(6, elapsedSec / 30));
+}
+
+function estimateEtaSec(state, elapsedSec, pct) {
+  if (pct < 8 || pct >= 99 || elapsedSec < 5) return null;
+  const total = elapsedSec / (pct / 100);
+  return Math.max(0, Math.round(total - elapsedSec));
+}
+
+// Slim a history snapshot for localStorage while keeping every field
+// the engine --history compare needs (version/date/site/host/
+// health_score/pages_checked/limit/section_counts/issues[key,...]).
+function slimSnapshot(snap) {
+  if (!snap || typeof snap !== "object") return null;
+  return {
+    version: snap.version ?? 1,
+    date: snap.date || new Date().toISOString(),
+    site: snap.site || "",
+    host: snap.host || "",
+    health_score: snap.health_score ?? null,
+    pages_checked: snap.pages_checked ?? null,
+    limit: snap.limit ?? 0,
+    ignored_count: snap.ignored_count ?? 0,
+    section_counts: snap.section_counts || {},
+    issues: (snap.issues || []).map((r) => ({
+      key: r.key, section: r.section, url: r.url,
+      issue: String(r.issue || "").slice(0, 220),
+    })),
+  };
+}
+
+function parseFixQueueCount(summary) {
+  const m = String(summary || "").match(/FIX QUEUE: mot (\d+) kaj/);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+// Browser compare of two snapshots, same key logic as engine
+// compare_history: new = in new not old, fixed = in old not new.
+function compareSnapshots(oldSnap, newSnap) {
+  const oldByKey = new Map((oldSnap.issues || []).map((r) => [r.key, r]));
+  const newByKey = new Map((newSnap.issues || []).map((r) => [r.key, r]));
+  const added = [...newByKey.values()].filter((r) => !oldByKey.has(r.key));
+  const fixed = [...oldByKey.values()].filter((r) => !newByKey.has(r.key));
+  const unchanged = [...newByKey.keys()].filter((k) => oldByKey.has(k)).length;
+  const sortFn = (a, b) =>
+    (a.section + a.url).localeCompare(b.section + b.url);
+  added.sort(sortFn); fixed.sort(sortFn);
+  const sections = {};
+  const count = (snap) => {
+    const c = {};
+    for (const r of snap.issues || []) c[r.section] = (c[r.section] || 0) + 1;
+    return c;
+  };
+  const oc = count(oldSnap), nc = count(newSnap);
+  for (const s of new Set([...Object.keys(oc), ...Object.keys(nc)])) {
+    sections[s] = { old: oc[s] || 0, new: nc[s] || 0,
+                    delta: (nc[s] || 0) - (oc[s] || 0) };
+  }
+  const oh = oldSnap.health_score, nh = newSnap.health_score;
+  return {
+    healthOld: oh ?? null, healthNew: nh ?? null,
+    healthDelta: (typeof oh === "number" && typeof nh === "number")
+      ? nh - oh : null,
+    added, fixed, unchanged, sections,
+    oldDate: oldSnap.date || "", newDate: newSnap.date || "",
+    oldSite: oldSnap.site || oldSnap.host || "",
+    newSite: newSnap.site || newSnap.host || "",
+    oldPages: oldSnap.pages_checked ?? null,
+    newPages: newSnap.pages_checked ?? null,
+  };
+}
+
+
+/* ---------- auto-chunk + checkpoint (pure, node-testable) ---------- */
+
+const CHUNK_THRESHOLD = 200;   // page count above this -> chunked flow
+const AUTO_RETRY_MAX = 6;      // consecutive auto-retries before banner
+
+function shrinkChunkSize(size) {
+  return Math.max(5, Math.floor((size || 60) / 2));
+}
+
+// Grow fast chunks, shrink slow ones; target ~75s per chunk request.
+function adaptChunkSize(size, doneCount, elapsedSec, requested) {
+  if (doneCount < requested) return shrinkChunkSize(size); // partial return
+  if (elapsedSec < 25) return Math.min(100, Math.ceil(size * 1.5));
+  if (elapsedSec > 150) return shrinkChunkSize(size);
+  return size;
+}
+
+function retryDelaySec(failures) {
+  return [3, 8, 20, 30, 30, 30][Math.min(failures - 1, 5)] || 30;
+}
+function shouldAutoRetry(failures) {
+  return failures <= AUTO_RETRY_MAX;
+}
+
+function makeJob(site, plan) {
+  return { site, plan: plan || null, records: [], chunkSize: 60,
+           headQueue: null, headResults: {}, headBatch: 250,
+           done: false, resultSummary: null };
+}
+function makeCheckpoint(options, jobs, historySnapshot) {
+  return { version: 1, created: new Date().toISOString(), options,
+           jobs, jobIndex: 0, historySnapshot: historySnapshot || null };
+}
+function remainingUrls(job) {
+  if (!job.plan) return [];
+  const done = new Set((job.records || []).map((r) => r.url));
+  return job.plan.urls.filter((u) => !done.has(u));
+}
+function applyCrawlResult(job, records) {
+  const byUrl = new Map((job.records || []).map((r) => [r.url, r]));
+  for (const r of records || []) if (r && r.url) byUrl.set(r.url, r);
+  const order = job.plan ? job.plan.urls : [...byUrl.keys()];
+  job.records = order.filter((u) => byUrl.has(u)).map((u) => byUrl.get(u));
+  return job.records.length;
+}
+function normUrlClient(u) {
   try {
-    const r = await fetch("/api/audit", { signal: AbortSignal.timeout(15000) });
-    if (!r.ok) throw new Error("status " + r.status);
-    pill.textContent = "Audit engine চালু ✅ (Vercel function, max ৫ মিনিট/audit)";
-    pill.className = "status-pill ok";
-  } catch {
-    pill.textContent = "Engine check হয়নি — Audit চেপে দেখো, প্রথমবার একটু সময় লাগতে পারে";
-    pill.className = "status-pill bad";
-  }
+    const p = new URL(u);
+    return p.protocol + "//" + p.host.toLowerCase() +
+           (p.pathname.replace(/\/+$/, "") || "/");
+  } catch { return u; }
 }
-checkBackend();
-
-async function readHistoryFile() {
-  const f = $("historyFile").files[0];
-  if (!f) return null;
-  try {
-    return JSON.parse(await f.text());
-  } catch {
-    throw new Error("history ফাইলটা ঠিক JSON না — আগের audit-এর history_snapshot.json দাও");
+// URLs the engine will HEAD-check in analyze: internal targets not
+// already known-200, all external targets, all image srcs.
+function deriveHeadQueue(records) {
+  const knownOk = new Set(records.filter((r) => r.status === 200)
+                                 .map((r) => normUrlClient(r.url)));
+  const queue = new Set();
+  for (const r of records) {
+    for (const t of r._internal || []) {
+      if (!knownOk.has(normUrlClient(t))) queue.add(t);
+    }
+    for (const t of r._external || []) queue.add(t);
+    for (const img of r._images || []) if (img.src) queue.add(img.src);
   }
+  return [...queue];
 }
-
-function b64ToBlob(b64, type) {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new Blob([bytes], { type });
-}
-
-async function showResult(d) {
-  $("healthScore").textContent = d.health ?? "–";
-  $("summary").textContent = d.summary || "";
-  const zipBlob = b64ToBlob(d.zip_base64, "application/zip");
-  $("downloadZip").href = URL.createObjectURL(zipBlob);
-  $("downloadZip").download = "audit-report.zip";
-
-  let html = d.report_html;
-  if (!html && window.JSZip) {
-    // Boro report hole server HTML inline pathay na — zip theke ber koro
-    const zip = await JSZip.loadAsync(zipBlob);
-    const entry = zip.file("report.html");
-    if (entry) html = await entry.async("string");
-  }
-  if (html) {
-    $("openReport").href =
-      URL.createObjectURL(new Blob([html], { type: "text/html" }));
-  }
-  if (d.history_snapshot) {
-    $("downloadHistory").href = URL.createObjectURL(new Blob(
-      [JSON.stringify(d.history_snapshot, null, 2)],
-      { type: "application/json" }));
-    $("downloadHistory").download = "history_snapshot.json";
-  }
-  $("resultCard").hidden = false;
-  $("resultCard").scrollIntoView({ behavior: "smooth" });
+function checkpointSummary(cp) {
+  const jobs = cp.jobs || [];
+  const job = jobs[Math.min(cp.jobIndex || 0, jobs.length - 1)] || {};
+  const total = job.plan ? job.plan.total : 0;
+  const done = job.plan ? total - remainingUrls(job).length : 0;
+  return { site: job.site || cp.options?.site || "", total, done,
+           jobs: jobs.length, jobIndex: cp.jobIndex || 0 };
 }
 
-$("runBtn").addEventListener("click", async () => {
-  const site = $("site").value.trim();
-  if (!site) { msg("আগে website link দাও"); return; }
-  $("runBtn").disabled = true;
-  $("resultCard").hidden = true;
-  $("logCard").hidden = false;
-  $("log").textContent = "Audit শুরু হচ্ছে…";
-  msg("");
-  const startedAt = Date.now();
-  try {
-    const payload = {
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { formatElapsed, parseProgressLine, estimateProgress,
+    estimateEtaSec, slimSnapshot, parseFixQueueCount, compareSnapshots,
+    CHUNK_THRESHOLD, AUTO_RETRY_MAX, shrinkChunkSize, adaptChunkSize,
+    retryDelaySec, shouldAutoRetry, makeJob, makeCheckpoint,
+    remainingUrls, applyCrawlResult, deriveHeadQueue, checkpointSummary };
+}
+
+/* ---------- browser UI ---------- */
+if (typeof document !== "undefined") {
+  const $ = (id) => document.getElementById(id);
+  const msg = (t) => { $("msg").textContent = t || ""; };
+  const STORE_KEY = "websiteAuditLast2V1";
+  let pendingHistory = null;   // stored snapshot chosen for next run
+  let pendingLabel = "";
+
+  async function checkBackend() {
+    const pill = $("backendStatus");
+    try {
+      const r = await fetch("/api/audit",
+        { signal: AbortSignal.timeout(15000) });
+      if (!r.ok) throw new Error("status " + r.status);
+      pill.textContent = "Audit engine চালু ✅ (Vercel, max ৫ মিনিট/audit)";
+      pill.className = "status-pill ok";
+    } catch {
+      pill.textContent = "Engine check হয়নি — Audit চেপে দেখো";
+      pill.className = "status-pill bad";
+    }
+  }
+  checkBackend();
+
+  /* ----- last-2 storage ----- */
+  function loadStored() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(STORE_KEY) || "[]");
+      return Array.isArray(arr) ? arr.slice(0, 2) : [];
+    } catch { return []; }
+  }
+  function saveStored(list) {
+    // Quota-safe: shrink summary, then drop to 1 entry, before failing.
+    const attempts = [
+      list,
+      list.map((e) => ({ ...e, summary: (e.summary || "").slice(0, 800) })),
+      list.slice(0, 1),
+    ];
+    for (const a of attempts) {
+      try {
+        localStorage.setItem(STORE_KEY, JSON.stringify(a));
+        return a;
+      } catch { /* try smaller */ }
+    }
+    return null;
+  }
+  function storeAudit(site, final) {
+    if (!final.history_snapshot) return;
+    const entry = {
+      id: Date.now(),
+      date: new Date().toISOString(),
       site,
-      competitor: $("competitor").value.trim() || null,
-      limit: parseInt($("limit").value || "0", 10),
-      pagespeed: $("pagespeed").checked,
-      psi_key: $("psiKey").value.trim() || null,
-      theme_ignore: $("themeIgnore").checked,
-      history_snapshot: await readHistoryFile(),
-      ignore_rules: $("ignoreRules").value.trim() || null,
+      health: final.health ?? null,
+      fixQueue: parseFixQueueCount(final.summary),
+      summary: (final.summary || "").slice(0, 6000),
+      snapshot: slimSnapshot(final.history_snapshot),
     };
+    const list = [entry, ...loadStored()].slice(0, 2);
+    const saved = saveStored(list);
+    if (!saved) {
+      msg("Audit শেষ, কিন্তু browser storage ভরা বলে save হয়নি — " +
+          "history file download করে রেখে দাও।");
+    }
+    renderStored();
+  }
+  function fmtDate(iso) {
+    try {
+      return new Date(iso).toLocaleString("bn-BD",
+        { dateStyle: "medium", timeStyle: "short" });
+    } catch { return iso || ""; }
+  }
+  function downloadJson(obj, name) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob(
+      [JSON.stringify(obj, null, 2)], { type: "application/json" }));
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  }
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g,
+      (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;",
+                '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function renderStored() {
+    const list = loadStored();
+    const box = $("storedList");
+    if (!list.length) {
+      box.innerHTML = '<div class="empty">এখনো কোনো audit save নেই — ' +
+        "একটা audit চালালেই এখানে থাকবে।</div>";
+    } else {
+      box.innerHTML = list.map((e, i) => `
+        <div class="stored-item">
+          <div class="stored-top">
+            <div><b>${esc(e.site)}</b><br>
+              <span class="muted">${esc(fmtDate(e.date))}` +
+              `${e.snapshot?.pages_checked ? " · " +
+                e.snapshot.pages_checked + " page" : ""}` +
+              `${e.fixQueue != null ? " · fix queue " + e.fixQueue : ""}</span></div>
+            <div class="stored-health">${e.health ?? "–"}<small>/100</small></div>
+          </div>
+          <div class="stored-actions">
+            <button data-act="use" data-i="${i}">পরের audit-এ compare-এ ব্যবহার</button>
+            <button data-act="dl" data-i="${i}">⬇️ history file</button>
+            <button data-act="del" data-i="${i}">মুছে ফেলো</button>
+          </div>
+        </div>`).join("");
+    }
+    // compare selects
+    const opts = list.map((e, i) =>
+      `<option value="${i}">${esc(fmtDate(e.date))} · ${esc(e.site)} · ` +
+      `health ${e.health ?? "–"}</option>`).join("");
+    $("compareOld").innerHTML =
+      '<option value="">— save করা থেকে বাছো —</option>' + opts;
+    $("compareNew").innerHTML =
+      '<option value="">— save করা থেকে বাছো —</option>' + opts;
+    if (list.length >= 2) { $("compareOld").value = "1"; $("compareNew").value = "0"; }
+    else if (list.length === 1) { $("compareNew").value = "0"; }
+  }
+
+  $("storedList").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-act]");
+    if (!btn) return;
+    const list = loadStored();
+    const entry = list[parseInt(btn.dataset.i, 10)];
+    if (!entry) return;
+    if (btn.dataset.act === "dl") {
+      downloadJson(entry.snapshot, "history_snapshot.json");
+    } else if (btn.dataset.act === "use") {
+      pendingHistory = entry.snapshot;
+      pendingLabel = fmtDate(entry.date) + " · " + entry.site;
+      $("pendingHistoryText").textContent =
+        "পরের audit-এ compare হবে এই history দিয়ে: " + pendingLabel;
+      $("pendingHistory").hidden = false;
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      msg("ঠিক আছে — এখন Audit চাপলেই আগেরটার সাথে compare হবে।");
+    } else if (btn.dataset.act === "del") {
+      list.splice(parseInt(btn.dataset.i, 10), 1);
+      saveStored(list);
+      renderStored();
+    }
+  });
+  $("clearPending").addEventListener("click", () => {
+    pendingHistory = null;
+    $("pendingHistory").hidden = true;
+  });
+  renderStored();
+
+  /* ----- compare ----- */
+  async function snapshotFrom(selectId, fileId) {
+    const f = $(fileId).files[0];
+    if (f) {
+      const data = JSON.parse(await f.text());
+      if (!data || !Array.isArray(data.issues)) {
+        throw new Error("Upload করা ফাইলটা history_snapshot না");
+      }
+      return slimSnapshot(data);
+    }
+    const idx = $(selectId).value;
+    if (idx === "") return null;
+    const entry = loadStored()[parseInt(idx, 10)];
+    return entry ? entry.snapshot : null;
+  }
+  function issueListHtml(title, rows, cap) {
+    if (!rows.length) return `<h3>${title} (0)</h3><p class="muted">নেই 🎉</p>`;
+    const items = rows.slice(0, cap).map((r) =>
+      `<li><span class="sec">[${esc(r.section)}]</span> ${esc(r.issue)}<br>` +
+      `<span class="muted">${esc(r.url)}</span></li>`).join("");
+    const more = rows.length > cap
+      ? `<p class="muted">আরও ${rows.length - cap}টা আছে (প্রথম ${cap}টা দেখালাম)</p>` : "";
+    return `<h3>${title} (${rows.length})</h3>` +
+      `<ul class="issue-list">${items}</ul>${more}`;
+  }
+  $("compareBtn").addEventListener("click", async () => {
+    const box = $("compareResult");
+    try {
+      const oldS = await snapshotFrom("compareOld", "compareOldFile");
+      const newS = await snapshotFrom("compareNew", "compareNewFile");
+      if (!oldS || !newS) {
+        box.hidden = false;
+        box.innerHTML = '<p class="msg">দুটো audit-ই বাছো বা upload করো</p>';
+        return;
+      }
+      const c = compareSnapshots(oldS, newS);
+      const delta = c.healthDelta == null ? "–"
+        : (c.healthDelta > 0 ? "+" : "") + c.healthDelta;
+      const secRows = Object.entries(c.sections)
+        .sort((a, b) => Math.abs(b[1].delta) - Math.abs(a[1].delta))
+        .map(([s, v]) => `<tr><td>${esc(s)}</td><td>${v.old}</td>` +
+          `<td>${v.new}</td><td>${v.delta > 0 ? "+" : ""}${v.delta}</td></tr>`)
+        .join("");
+      const scopeWarn = (c.oldPages && c.newPages && c.oldPages !== c.newPages)
+        ? `<p class="msg">⚠️ Page সংখ্যা আলাদা (${c.oldPages} বনাম ` +
+          `${c.newPages}) — new/fixed হিসাব সেই অনুযায়ী বুঝতে হবে।</p>` : "";
+      box.innerHTML = `
+        <p class="muted">${esc(fmtDate(c.oldDate))} (${esc(c.oldSite)})
+          → ${esc(fmtDate(c.newDate))} (${esc(c.newSite)})</p>
+        ${scopeWarn}
+        <div class="compare-stats">
+          <div class="stat ${c.healthDelta >= 0 ? "good" : "bad"}">
+            <b>${c.healthOld ?? "–"} → ${c.healthNew ?? "–"}</b>
+            <small>health (${delta})</small></div>
+          <div class="stat bad"><b>${c.added.length}</b><small>নতুন issue</small></div>
+          <div class="stat good"><b>${c.fixed.length}</b><small>fixed হয়েছে</small></div>
+          <div class="stat warn"><b>${c.unchanged}</b><small>আগের মতোই</small></div>
+        </div>
+        <h3>Section অনুযায়ী</h3>
+        <table class="section-table"><tr><th>Section</th><th>আগে</th>
+          <th>এখন</th><th>পার্থক্য</th></tr>${secRows}</table>
+        ${issueListHtml("🆕 নতুন issue", c.added, 50)}
+        ${issueListHtml("✅ Fixed issue", c.fixed, 50)}`;
+      box.hidden = false;
+      box.scrollIntoView({ behavior: "smooth" });
+    } catch (e) {
+      box.hidden = false;
+      box.innerHTML = `<p class="msg">${esc(e.message || e)}</p>`;
+    }
+  });
+
+  /* ----- run audit ----- */
+  async function readHistoryFile() {
+    const f = $("historyFile").files[0];
+    if (f) {
+      try { return JSON.parse(await f.text()); }
+      catch {
+        throw new Error("history ফাইলটা ঠিক JSON না — " +
+          "আগের audit-এর history_snapshot.json দাও");
+      }
+    }
+    return pendingHistory;
+  }
+  function b64ToBlob(b64, type) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type });
+  }
+  function animateGauge(health) {
+    const arc = $("gaugeArc");
+    const circ = 2 * Math.PI * 68;
+    const frac = Math.max(0, Math.min(1, (health || 0) / 100));
+    arc.style.stroke = health >= 90 ? "#34e39a"
+      : health >= 70 ? "#ffc46b" : "#ff7d9c";
+    requestAnimationFrame(() => {
+      arc.style.strokeDashoffset = String(circ * (1 - frac));
+    });
+    // count-up number
+    const el = $("healthScore");
+    const t0 = performance.now();
+    const tick = (t) => {
+      const p = Math.min(1, (t - t0) / 1100);
+      el.textContent = Math.round((health || 0) * p);
+      if (p < 1) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+  async function showResult(d, site, elapsedSec) {
+    animateGauge(d.health ?? 0);
+    $("summary").textContent = d.summary || "";
+    $("resultMeta").textContent =
+      site + " · সময় লেগেছে " + formatElapsed(elapsedSec) + " মিনিট";
+    const zipBlob = b64ToBlob(d.zip_base64, "application/zip");
+    $("downloadZip").href = URL.createObjectURL(zipBlob);
+    $("downloadZip").download = "audit-report.zip";
+    let html = d.report_html;
+    if (!html && window.JSZip) {
+      const zip = await JSZip.loadAsync(zipBlob);
+      const entry = zip.file("report.html");
+      if (entry) html = await entry.async("string");
+    }
+    if (html) {
+      $("openReport").href =
+        URL.createObjectURL(new Blob([html], { type: "text/html" }));
+    }
+    if (d.history_snapshot) {
+      $("downloadHistory").href = URL.createObjectURL(new Blob(
+        [JSON.stringify(d.history_snapshot, null, 2)],
+        { type: "application/json" }));
+      $("downloadHistory").download = "history_snapshot.json";
+    }
+    $("resultCard").hidden = false;
+    $("resultCard").scrollIntoView({ behavior: "smooth" });
+  }
+
+  /* ----- checkpoint storage (IndexedDB, localStorage fallback) ----- */
+  const CP_KEY = "websiteAuditCheckpointV1";
+  function idbOpen() {
+    return new Promise((resolve, reject) => {
+      if (!window.indexedDB) return reject(new Error("no idb"));
+      const rq = indexedDB.open("websiteAuditDB", 1);
+      rq.onupgradeneeded = () => rq.result.createObjectStore("kv");
+      rq.onsuccess = () => resolve(rq.result);
+      rq.onerror = () => reject(rq.error);
+    });
+  }
+  async function idbOp(mode, fn) {
+    const db = await idbOpen();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("kv", mode);
+      const rq = fn(tx.objectStore("kv"));
+      rq.onsuccess = () => resolve(rq.result);
+      rq.onerror = () => reject(rq.error);
+      tx.oncomplete = () => db.close();
+    });
+  }
+  async function cpSave(cp) {
+    try {
+      await idbOp("readwrite", (st) => st.put(cp, CP_KEY));
+      return true;
+    } catch {
+      try {
+        localStorage.setItem(CP_KEY, JSON.stringify(cp));
+        return true;
+      } catch {
+        msg("⚠️ Browser storage-এ checkpoint save হয়নি (জায়গা নেই) — " +
+            "tab খোলা রাখো, বন্ধ হলে progress হারাবে।");
+        return false;
+      }
+    }
+  }
+  async function cpLoad() {
+    try {
+      const cp = await idbOp("readonly", (st) => st.get(CP_KEY));
+      if (cp) return cp;
+    } catch { /* fall through */ }
+    try {
+      return JSON.parse(localStorage.getItem(CP_KEY) || "null");
+    } catch { return null; }
+  }
+  async function cpClear() {
+    try { await idbOp("readwrite", (st) => st.delete(CP_KEY)); } catch {}
+    try { localStorage.removeItem(CP_KEY); } catch {}
+  }
+
+  /* ----- gzip record packing (5x smaller payloads) ----- */
+  const canGzip = typeof CompressionStream !== "undefined" &&
+                  typeof DecompressionStream !== "undefined";
+  async function gzipB64(text) {
+    const stream = new Blob([text]).stream()
+      .pipeThrough(new CompressionStream("gzip"));
+    const buf = await new Response(stream).arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 32768) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+    }
+    return btoa(bin);
+  }
+  async function gunzipB64(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const stream = new Blob([bytes]).stream()
+      .pipeThrough(new DecompressionStream("gzip"));
+    return await new Response(stream).text();
+  }
+  async function packRecords(records) {
+    if (canGzip) {
+      return { records_gzip_b64: await gzipB64(JSON.stringify(records)) };
+    }
+    return { records };
+  }
+  async function unpackRecords(final) {
+    if (final.records_gzip_b64) {
+      return JSON.parse(await gunzipB64(final.records_gzip_b64));
+    }
+    return final.records || [];
+  }
+
+  /* ----- run UI (timer/progress/log) ----- */
+  let stopRequested = false;
+  function makeUi() {
+    const state = { step: null, totalPages: null, donePages: null };
+    const startedAt = Date.now();
+    const logLines = [];
+    let finished = false;
+    const ui = {
+      state, startedAt,
+      log(line) {
+        logLines.push(line);
+        $("log").textContent = logLines.slice(-160).join("\n");
+        $("log").scrollTop = $("log").scrollHeight;
+        const p = parseProgressLine(line);
+        if (p.step) state.step = p.step;
+        if (p.totalPages && !state.lockTotal) state.totalPages = p.totalPages;
+        if (p.donePages != null && !state.lockTotal) {
+          state.donePages = p.donePages;
+        }
+        if (p.phase && !state.lockPhase) {
+          $("phaseLabel").textContent = p.phase + "…";
+        }
+        ui.paint();
+      },
+      phase(text, step) {
+        $("phaseLabel").textContent = text;
+        if (step) state.step = step;
+        ui.paint();
+      },
+      progress(done, total) {
+        state.donePages = done;
+        state.totalPages = total;
+        state.lockTotal = true;
+        ui.paint();
+      },
+      finish() { finished = true; state.step = 6; ui.paint(); },
+      paint() {
+        const elapsed = (Date.now() - startedAt) / 1000;
+        $("timer").textContent = formatElapsed(elapsed);
+        const pct = finished ? 100 : estimateProgress(state, elapsed);
+        $("progressBar").style.width = pct.toFixed(1) + "%";
+        $("progressPct").textContent = Math.round(pct) + "%";
+        const eta = estimateEtaSec(state, elapsed, pct);
+        $("etaLabel").textContent = finished ? "শেষ ✅"
+          : eta != null ? "আরও ~" + formatElapsed(eta) + " লাগতে পারে" : "";
+        const meta = [];
+        if (state.totalPages) {
+          meta.push(state.donePages != null
+            ? state.donePages + "/" + state.totalPages + " page"
+            : "মোট " + state.totalPages + " page");
+        }
+        meta.push("চলছে " + formatElapsed(elapsed));
+        $("progressMeta").textContent = meta.join(" · ");
+        document.querySelectorAll("#steps span").forEach((el) => {
+          const s = parseInt(el.dataset.step, 10);
+          el.className = finished || (state.step && s < state.step) ? "done"
+            : s === state.step ? "active" : "";
+        });
+      },
+    };
+    ui.timerId = setInterval(ui.paint, 250);
+    ui.paint();
+    return ui;
+  }
+  function beginRunUi() {
+    $("runBtn").disabled = true;
+    $("resultCard").hidden = true;
+    $("logCard").hidden = false;
+    $("log").textContent = "Audit শুরু হচ্ছে…";
+    $("stopBtn").hidden = false;
+    stopRequested = false;
+    msg("");
+    return makeUi();
+  }
+  function endRunUi(ui) {
+    clearInterval(ui.timerId);
+    ui.paint();
+    $("runBtn").disabled = false;
+    $("stopBtn").hidden = true;
+  }
+  $("stopBtn").addEventListener("click", () => {
+    stopRequested = true;
+    msg("থামানো হচ্ছে — চলতি chunk শেষ হলেই থামবে, progress save থাকবে। " +
+        "আবার খুললে নিজে থেকেই চালু হবে।");
+  });
+  const sleep = (sec) => new Promise((r) => setTimeout(r, sec * 1000));
+
+  /* ----- API call (NDJSON) ----- */
+  async function apiCall(payload, ui) {
     const r = await fetch("/api/audit", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     if (!r.ok || !r.body) throw new Error("Server error " + r.status);
-
-    // NDJSON stream: line dhore dhore log, shesh line-e final result
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
     let buf = "", final = null;
-    const logLines = [];
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -109,27 +704,327 @@ $("runBtn").addEventListener("click", async () => {
         if (!line) continue;
         let obj;
         try { obj = JSON.parse(line); } catch { continue; }
-        if (obj.log !== undefined) {
-          logLines.push(obj.log);
-          $("log").textContent = logLines.slice(-120).join("\n");
-          $("log").scrollTop = $("log").scrollHeight;
-        } else if (obj.done !== undefined) {
-          final = obj;
-        }
+        if (obj.log !== undefined) ui.log(obj.log);
+        else if (obj.done !== undefined) final = obj;
       }
     }
     if (!final) {
-      const mins = Math.round((Date.now() - startedAt) / 60000);
-      throw new Error(
-        "Audit শেষ হওয়ার আগেই connection কেটে গেছে (" + mins + " মিনিট চলেছে)। " +
-        "Vercel free function-এর সীমা ৫ মিনিট — site বড় হলে page limit কমিয়ে " +
-        "আবার try করো, বা Render version-টা ব্যবহার করো।");
+      const e = new Error("connection কেটে গেছে (timeout হতে পারে)");
+      e.retryable = true;
+      throw e;
     }
-    if (!final.done) throw new Error(final.error || "Audit ব্যর্থ হয়েছে, log দেখো");
-    await showResult(final);
-  } catch (e) {
-    msg(e.message || "কিছু একটা ভুল হয়েছে, আবার try করো");
-  } finally {
-    $("runBtn").disabled = false;
+    if (!final.done) {
+      const e = new Error(final.error || "Audit ব্যর্থ হয়েছে, log দেখো");
+      e.retryable = !!final.retryable;
+      throw e;
+    }
+    return final;
   }
-});
+
+  // Auto-retry wrapper: failure -> wait, shrink chunk, try again —
+  // no click needed while the tab stays open. Gives up after
+  // AUTO_RETRY_MAX consecutive failures (checkpoint banner then).
+  async function withAutoRetry(label, ui, shrink, fn) {
+    let failures = 0;
+    for (;;) {
+      if (stopRequested) throw new Error("__STOPPED__");
+      try {
+        return await fn();
+      } catch (e) {
+        if (e.message === "__STOPPED__") throw e;
+        failures += 1;
+        if (!shouldAutoRetry(failures)) throw e;
+        const wait = retryDelaySec(failures);
+        if (shrink) shrink();
+        ui.phase("⚠️ " + label + " আটকেছে (" + e.message + ") — " +
+                 wait + " সেকেন্ডে নিজে থেকেই আবার try হবে " +
+                 "(try " + failures + "/" + AUTO_RETRY_MAX + ", " +
+                 "ছোট chunk-এ)", ui.state.step);
+        ui.log("Auto-retry " + failures + ": " + label + " — " + e.message);
+        await sleep(wait);
+      }
+    }
+  }
+
+  /* ----- chunked flow with checkpoint ----- */
+  async function runChunked(cp, ui) {
+    const finals = [];
+    for (let ji = 0; ji < cp.jobs.length; ji++) {
+      const job = cp.jobs[ji];
+      cp.jobIndex = ji;
+      const tag = cp.jobs.length > 1
+        ? (ji === 0 ? "নিজের site: " : "Competitor: ") : "";
+      if (job.done && job.resultSummary) { finals.push(null); continue; }
+
+      if (!job.plan) {
+        ui.phase(tag + "Sitemap + robots খুঁজছি…", 1);
+        job.plan = await withAutoRetry("plan", ui, null, () =>
+          apiCall({ mode: "plan", site: job.site,
+                    limit: cp.options.limit }, ui));
+        await cpSave(cp);
+      }
+      const total = job.plan.total;
+      ui.log(tag + "মোট " + total + " page — chunk-এ chunk-এ audit হবে, " +
+             "প্রতিটা chunk শেষে progress save হবে।");
+
+      // crawl phase
+      let remaining = remainingUrls(job);
+      while (remaining.length) {
+        const slice = remaining.slice(0, job.chunkSize);
+        const chunkNo = Math.floor((total - remaining.length) /
+                                   job.chunkSize) + 1;
+        const chunkTotal = Math.ceil(total / job.chunkSize);
+        ui.phase(tag + "Chunk " + chunkNo + "/" + chunkTotal +
+                 " চলছে — " + (total - remaining.length) + "/" + total +
+                 " page হয়েছে", 2);
+        ui.progress(total - remaining.length, total);
+        const t0 = Date.now();
+        const final = await withAutoRetry("chunk crawl", ui,
+          () => { job.chunkSize = shrinkChunkSize(job.chunkSize); },
+          () => apiCall({ mode: "crawl_chunk", site: job.site,
+                          urls: slice, budget_s: 210,
+                          accept_gzip: canGzip }, ui));
+        const records = await unpackRecords(final);
+        applyCrawlResult(job, records);
+        job.chunkSize = adaptChunkSize(job.chunkSize, records.length,
+          (Date.now() - t0) / 1000, slice.length);
+        await cpSave(cp);
+        remaining = remainingUrls(job);
+        ui.progress(total - remaining.length, total);
+        ui.log("✅ Checkpoint save: " + (total - remaining.length) +
+               "/" + total + " page। এখন tab বন্ধ হলেও এখান থেকে " +
+               "আবার চালু হবে।");
+        if (stopRequested) throw new Error("__STOPPED__");
+      }
+
+      // head-check phase (broken internal/external + images)
+      if (!job.headQueue) {
+        job.headQueue = deriveHeadQueue(job.records);
+        job.headResults = job.headResults || {};
+        await cpSave(cp);
+      }
+      let headLeft = job.headQueue.filter((u) => !(u in job.headResults));
+      while (headLeft.length) {
+        const batch = headLeft.slice(0, job.headBatch || 250);
+        ui.phase(tag + "Broken link + ছবি check — " +
+                 (job.headQueue.length - headLeft.length) + "/" +
+                 job.headQueue.length + " URL", 3);
+        const final = await withAutoRetry("link/image check", ui,
+          () => { job.headBatch = Math.max(25,
+                    Math.floor((job.headBatch || 250) / 2)); },
+          () => apiCall({ mode: "head_chunk", urls: batch,
+                          budget_s: 210 }, ui));
+        Object.assign(job.headResults, final.results || {});
+        await cpSave(cp);
+        headLeft = job.headQueue.filter((u) => !(u in job.headResults));
+        if (stopRequested) throw new Error("__STOPPED__");
+      }
+
+      // analyze / combine phase
+      ui.phase(tag + "সব page মিলিয়ে analysis + report তৈরি হচ্ছে…", 5);
+      ui.progress(total, total);
+      const packed = await packRecords(job.records);
+      const final = await withAutoRetry("analysis", ui, null, () =>
+        apiCall({ mode: "analyze", site: job.site, plan: job.plan,
+                  ...packed, head_results: job.headResults,
+                  limit: cp.options.limit,
+                  pagespeed: cp.options.pagespeed,
+                  psi_key: $("psiKey").value.trim() || null,
+                  theme_ignore: cp.options.themeIgnore,
+                  history_snapshot: ji === 0 ? cp.historySnapshot : null,
+                  ignore_rules: cp.options.ignoreRules }, ui));
+      job.done = true;
+      job.resultSummary = { health: final.health, summary: final.summary };
+      await cpSave(cp);
+      finals.push(final);
+    }
+    return finals;
+  }
+
+  async function finishChunked(cp, ui, finals) {
+    const main = finals[0];
+    ui.finish();
+    ui.phase("Audit শেষ ✅", 6);
+    await cpClear();
+    hideResumeBanner();
+    if (main) {
+      storeAudit(cp.options.site, main);
+      await showResult(main, cp.options.site,
+                       (Date.now() - ui.startedAt) / 1000);
+    } else if (cp.jobs[0].resultSummary) {
+      // Resumed after main site finished: zip was in the old tab.
+      $("summary").textContent = cp.jobs[0].resultSummary.summary || "";
+      animateGauge(cp.jobs[0].resultSummary.health ?? 0);
+      $("resultCard").hidden = false;
+      msg("নিজের site-এর audit আগের session-এ শেষ হয়েছিল — summary " +
+          "দেখানো হলো, report zip পেতে আবার audit চালাও।");
+    }
+    if (cp.jobs.length > 1 && cp.jobs[1].resultSummary) {
+      msg("Competitor (" + cp.jobs[1].site + ") health: " +
+          cp.jobs[1].resultSummary.health + "/100 · নিজের site: " +
+          (cp.jobs[0].resultSummary?.health ?? "–") + "/100। " +
+          "বড় site বলে compare report-এর বদলে দুটো আলাদা audit হয়েছে।");
+    }
+  }
+
+  async function executeCheckpoint(cp) {
+    const ui = beginRunUi();
+    try {
+      const finals = await runChunked(cp, ui);
+      await finishChunked(cp, ui, finals);
+    } catch (e) {
+      if (e.message === "__STOPPED__") {
+        ui.phase("থামানো হয়েছে — progress save আছে", ui.state.step);
+        msg("ঠিক আছে, থামলাম। Page আবার খুললেই নিজে থেকে চালু হবে, " +
+            "বা নিচের banner থেকে এখনই চালু করতে পারো।");
+        showResumeBanner(cp, false);
+      } else {
+        ui.phase("Audit থেমে গেছে — progress save আছে", ui.state.step);
+        msg("বারবার try করেও এগোয়নি (" + (e.message || e) + ")। " +
+            "Progress save আছে — কিছুক্ষণ পরে banner থেকে আবার চালু করো।");
+        showResumeBanner(cp, false);
+      }
+    } finally {
+      endRunUi(ui);
+    }
+  }
+
+  /* ----- resume banner + auto-resume countdown ----- */
+  let autoResumeUsed = false;   // auto-resume only once per page load
+  let countdownTimer = null;
+  function hideResumeBanner() {
+    $("resumeBanner").hidden = true;
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+  }
+  function showResumeBanner(cp, auto) {
+    const s = checkpointSummary(cp);
+    $("resumeText").innerHTML =
+      "আগের audit অসম্পূর্ণ: <b>" + esc(s.site) + "</b> — " +
+      s.done + "/" + s.total + " page হয়েছে" +
+      (s.jobs > 1 ? " (মোট " + s.jobs + "টা site)" : "") +
+      "। যেখান থেকে থেমেছিল সেখান থেকেই বাকিটা হবে, হয়ে যাওয়া " +
+      "page আবার audit হবে না।";
+    $("resumeBanner").hidden = false;
+    $("resumeStopBtn").hidden = !auto;
+    $("resumeHint").innerHTML = auto
+      ? "কিছু না করলে <b id=\"resumeCountdown\">৫</b> সেকেন্ডে নিজে " +
+        "থেকেই চালু হবে। Audit চলার সময় এই tab খোলা রাখতে হবে।"
+      : "চালু করতে button চাপো। Audit চলার সময় এই tab খোলা রাখতে হবে — " +
+        "tab বন্ধ হলে কাজ থামবে, কিন্তু progress save থাকবে।";
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+    if (auto && !autoResumeUsed) {
+      autoResumeUsed = true;
+      let left = 5;
+      countdownTimer = setInterval(() => {
+        left -= 1;
+        const el = $("resumeCountdown");
+        if (el) el.textContent = String(Math.max(left, 0));
+        if (left <= 0) {
+          clearInterval(countdownTimer);
+          countdownTimer = null;
+          hideResumeBanner();
+          executeCheckpoint(cp);
+        }
+      }, 1000);
+      $("resumeNowBtn").onclick = () => {
+        hideResumeBanner();
+        executeCheckpoint(cp);
+      };
+      $("resumeStopBtn").onclick = () => showResumeBanner(cp, false);
+    } else {
+      $("resumeNowBtn").onclick = () => {
+        hideResumeBanner();
+        executeCheckpoint(cp);
+      };
+    }
+    $("resumeDiscardBtn").onclick = async () => {
+      hideResumeBanner();
+      await cpClear();
+      msg("অসম্পূর্ণ audit বাদ দেওয়া হলো।");
+    };
+    $("resumeBanner").scrollIntoView({ behavior: "smooth" });
+  }
+  (async () => {
+    const cp = await cpLoad();
+    if (cp && cp.jobs && cp.jobs.some((j) => !j.done)) {
+      showResumeBanner(cp, true);
+    }
+  })();
+
+  /* ----- run button: plan first, then single-shot or auto-chunk ----- */
+  $("runBtn").addEventListener("click", async () => {
+    const site = $("site").value.trim();
+    if (!site) { msg("আগে website link দাও"); return; }
+    const competitor = $("competitor").value.trim() || null;
+    const options = {
+      site, competitor,
+      limit: parseInt($("limit").value || "0", 10),
+      pagespeed: $("pagespeed").checked,
+      themeIgnore: $("themeIgnore").checked,
+      ignoreRules: $("ignoreRules").value.trim() || null,
+    };
+    let historySnapshot;
+    try {
+      historySnapshot = await readHistoryFile();
+    } catch (e) { msg(e.message); return; }
+
+    const ui = beginRunUi();
+    try {
+      ui.phase("Sitemap + robots খুঁজছি…", 1);
+      const plan = await withAutoRetry("plan", ui, null, () =>
+        apiCall({ mode: "plan", site, limit: options.limit }, ui));
+      let compPlan = null;
+      if (competitor) {
+        compPlan = await withAutoRetry("competitor plan", ui, null, () =>
+          apiCall({ mode: "plan", site: competitor,
+                    limit: options.limit }, ui));
+      }
+      const big = plan.total > CHUNK_THRESHOLD ||
+                  (compPlan && compPlan.total > CHUNK_THRESHOLD);
+      if (!big) {
+        // Small site: original single-shot (compare report included).
+        ui.log("ছোট site (" + plan.total + " page) — একবারেই audit হবে।");
+        const final = await apiCall({
+          site, competitor, limit: options.limit,
+          pagespeed: options.pagespeed,
+          psi_key: $("psiKey").value.trim() || null,
+          theme_ignore: options.themeIgnore,
+          history_snapshot: historySnapshot,
+          ignore_rules: options.ignoreRules,
+        }, ui);
+        ui.finish();
+        ui.phase("Audit শেষ ✅", 6);
+        storeAudit(site, final);
+        await showResult(final, site, (Date.now() - ui.startedAt) / 1000);
+        return;
+      }
+      ui.log("বড় site (" + plan.total + " page) — auto-chunk mode: " +
+             "ভাগে ভাগে audit, প্রতিটা ভাগ শেষে checkpoint save, " +
+             "connection কাটলে নিজে থেকে আবার try। Tab খোলা রাখো।");
+      const jobs = [makeJob(site, plan)];
+      if (competitor) jobs.push(makeJob(competitor, compPlan));
+      const cp = makeCheckpoint(options, jobs, historySnapshot);
+      await cpSave(cp);
+      const finals = await runChunked(cp, ui);
+      await finishChunked(cp, ui, finals);
+    } catch (e) {
+      if (e.message === "__STOPPED__") {
+        ui.phase("থামানো হয়েছে — progress save আছে", ui.state.step);
+        const cp = await cpLoad();
+        if (cp) showResumeBanner(cp, false);
+      } else {
+        ui.phase("Audit থেমে গেছে", ui.state.step);
+        const cp = await cpLoad();
+        if (cp && cp.jobs.some((j) => !j.done)) {
+          msg("থেমে গেছে (" + (e.message || e) + "), কিন্তু progress " +
+              "save আছে — banner থেকে আবার চালু করো।");
+          showResumeBanner(cp, false);
+        } else {
+          msg(e.message || "কিছু একটা ভুল হয়েছে, আবার try করো");
+        }
+      }
+    } finally {
+      endRunUi(ui);
+    }
+  });
+}
