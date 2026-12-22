@@ -166,9 +166,65 @@ function shouldAutoRetry(failures) {
   return failures <= AUTO_RETRY_MAX;
 }
 
-function makeJob(site, plan) {
-  return { site, plan: plan || null, records: [], chunkSize: 60,
+/* Gentle mode: dhiro/protected site (202/403/429/503 beshi) hole
+   kom worker + delay diye dhire crawl, jate server block na kore. */
+const BLOCKED_STATUSES = [202, 403, 429, 503];
+const GENTLE_PARAMS = { workers: 3, delay: 0.7, chunkSize: 30,
+                        headBatch: 100 };
+function blockStats(records) {
+  const list = records || [];
+  const blocked = list.filter((r) =>
+    BLOCKED_STATUSES.includes(r.status)).length;
+  return { blocked, total: list.length,
+           rate: list.length ? blocked / list.length : 0 };
+}
+function shouldGentle(stats) {
+  return !!stats && stats.total >= 10 && stats.rate > 0.20;
+}
+function gentleApiParams(job) {
+  return job && job.gentle
+    ? { gentle: true, workers: GENTLE_PARAMS.workers,
+        delay: GENTLE_PARAMS.delay }
+    : { gentle: false, workers: 8, delay: 0 };
+}
+function blockedUrls(job) {
+  return (job.records || [])
+    .filter((r) => BLOCKED_STATUSES.includes(r.status))
+    .map((r) => r.url);
+}
+// Recheck result: shudhu recover howa (200) record bodlay; ekhono
+// atka thakle ager record-i thake. Returns recovered count.
+function applyRecheckResult(job, records) {
+  const byUrl = new Map((job.records || []).map((r) => [r.url, r]));
+  let recovered = 0;
+  for (const r of records || []) {
+    if (r && r.url && r.status === 200 && byUrl.has(r.url) &&
+        BLOCKED_STATUSES.includes(byUrl.get(r.url).status)) {
+      byUrl.set(r.url, r);
+      recovered += 1;
+    }
+  }
+  const order = job.plan ? job.plan.urls : [...byUrl.keys()];
+  job.records = order.filter((u) => byUrl.has(u)).map((u) => byUrl.get(u));
+  return recovered;
+}
+// Old checkpoint-e gentle/recheck field nao thakte pare: default bosao.
+function ensureJobDefaults(job, options) {
+  if (job.gentle === undefined) job.gentle = !!(options && options.gentle);
+  if (job.recheckDone === undefined) job.recheckDone = false;
+  if (!Array.isArray(job.recheckDoneUrls)) job.recheckDoneUrls = [];
+  if (!job.chunkSize) job.chunkSize = job.gentle ? 30 : 60;
+  if (!job.headBatch) job.headBatch = 250;
+  if (!job.headResults) job.headResults = {};
+  if (!Array.isArray(job.records)) job.records = [];
+  return job;
+}
+
+function makeJob(site, plan, gentle) {
+  return { site, plan: plan || null, records: [],
+           chunkSize: gentle ? GENTLE_PARAMS.chunkSize : 60,
            headQueue: null, headResults: {}, headBatch: 250,
+           gentle: !!gentle, recheckDone: false, recheckDoneUrls: [],
            done: false, resultSummary: null };
 }
 function makeCheckpoint(options, jobs, historySnapshot) {
@@ -232,7 +288,10 @@ if (typeof module !== "undefined" && module.exports) {
     CHUNK_THRESHOLD, AUTO_RETRY_MAX, shrinkChunkSize, adaptChunkSize,
     retryDelaySec, shouldAutoRetry, makeJob, makeCheckpoint,
     remainingUrls, applyCrawlResult, deriveHeadQueue,
-    mergeHeadQueue, checkpointSummary };
+    mergeHeadQueue, checkpointSummary,
+    BLOCKED_STATUSES, GENTLE_PARAMS, blockStats, shouldGentle,
+    gentleApiParams, blockedUrls, applyRecheckResult,
+    ensureJobDefaults };
 }
 
 /* ---------- browser UI ---------- */
@@ -760,7 +819,7 @@ if (typeof document !== "undefined") {
   async function runChunked(cp, ui) {
     const finals = [];
     for (let ji = 0; ji < cp.jobs.length; ji++) {
-      const job = cp.jobs[ji];
+      const job = ensureJobDefaults(cp.jobs[ji], cp.options);
       cp.jobIndex = ji;
       const tag = cp.jobs.length > 1
         ? (ji === 0 ? "নিজের site: " : "Competitor: ") : "";
@@ -776,11 +835,17 @@ if (typeof document !== "undefined") {
       const total = job.plan.total;
       ui.log(tag + "মোট " + total + " page — chunk-এ chunk-এ audit হবে, " +
              "প্রতিটা chunk শেষে progress save হবে।");
+      if (job.gentle) {
+        ui.log(tag + "🐢 Gentle mode চালু — ধীরে crawl হবে " +
+               "(৩ worker, delay সহ), যাতে site protection না দেয়।");
+      }
 
       // crawl phase
       let remaining = remainingUrls(job);
       while (remaining.length) {
-        const slice = remaining.slice(0, job.chunkSize);
+        const slice = remaining.slice(0, job.gentle
+          ? Math.min(job.chunkSize, GENTLE_PARAMS.chunkSize)
+          : job.chunkSize);
         const chunkNo = Math.floor((total - remaining.length) /
                                    job.chunkSize) + 1;
         const chunkTotal = Math.ceil(total / job.chunkSize);
@@ -793,11 +858,26 @@ if (typeof document !== "undefined") {
           () => { job.chunkSize = shrinkChunkSize(job.chunkSize); },
           () => apiCall({ mode: "crawl_chunk", site: job.site,
                           urls: slice, budget_s: 210,
+                          ...gentleApiParams(job),
                           accept_gzip: canGzip }, ui));
         const records = await unpackRecords(final);
         applyCrawlResult(job, records);
-        job.chunkSize = adaptChunkSize(job.chunkSize, records.length,
-          (Date.now() - t0) / 1000, slice.length);
+        if (!job.gentle && shouldGentle(blockStats(job.records))) {
+          job.gentle = true;
+          job.chunkSize = Math.min(job.chunkSize,
+                                   GENTLE_PARAMS.chunkSize);
+          const bs = blockStats(job.records);
+          ui.log("🐢 Site protection দিচ্ছে (" + bs.blocked + "/" +
+                 bs.total + " page 202/403/429/503) — gentle mode-এ " +
+                 "ধীরে চলছে, যাতে server block না করে।");
+          ui.phase(tag + "Gentle mode: ধীরে audit চলছে…", 2);
+        }
+        job.chunkSize = job.gentle
+          ? Math.min(GENTLE_PARAMS.chunkSize,
+                     adaptChunkSize(job.chunkSize, records.length,
+                       (Date.now() - t0) / 1000, slice.length))
+          : adaptChunkSize(job.chunkSize, records.length,
+              (Date.now() - t0) / 1000, slice.length);
         await cpSave(cp);
         remaining = remainingUrls(job);
         ui.progress(total - remaining.length, total);
@@ -805,6 +885,57 @@ if (typeof document !== "undefined") {
                "/" + total + " page। এখন tab বন্ধ হলেও এখান থেকে " +
                "আবার চালু হবে।");
         if (stopRequested) throw new Error("__STOPPED__");
+      }
+
+      // recheck pass: protection-e atka page ekbar dhire abar check.
+      // Checkpoint-e recheckDoneUrls thake, tai majhpothe thamleo
+      // hoye jawa recheck abar hobe na. Old checkpoint-e field na
+      // thakle ensureJobDefaults bosiye dey, recheck cholbe.
+      if (!job.recheckDone) {
+        let recheckLeft = blockedUrls(job).filter(
+          (u) => !job.recheckDoneUrls.includes(u));
+        if (recheckLeft.length) {
+          ui.log(tag + "🐢 Bot-protection-এ আটকানো " +
+                 recheckLeft.length + " page ধীরে recheck হচ্ছে…");
+        }
+        while (recheckLeft.length) {
+          const batch = recheckLeft.slice(0, GENTLE_PARAMS.chunkSize);
+          ui.phase(tag + "Protection recheck — " +
+                   (blockedUrls(job).length - recheckLeft.length) +
+                   "/" + blockedUrls(job).length + " page", 2);
+          const wasGentle = job.gentle;
+          job.gentle = true;
+          let final;
+          try {
+            final = await withAutoRetry("protection recheck", ui, null,
+              () => apiCall({ mode: "crawl_chunk", site: job.site,
+                              urls: batch, budget_s: 210,
+                              gentle: true, workers: 2, delay: 0.7,
+                              accept_gzip: canGzip }, ui));
+          } finally { job.gentle = wasGentle || job.gentle; }
+          const records = await unpackRecords(final);
+          const recovered = applyRecheckResult(job, records);
+          for (const u of batch) {
+            if (!job.recheckDoneUrls.includes(u)) {
+              job.recheckDoneUrls.push(u);
+            }
+          }
+          if (recovered) {
+            ui.log("✅ Recheck-এ " + recovered + " page recover হলো।");
+          }
+          await cpSave(cp);
+          recheckLeft = blockedUrls(job).filter(
+            (u) => !job.recheckDoneUrls.includes(u));
+          if (stopRequested) throw new Error("__STOPPED__");
+        }
+        job.recheckDone = true;
+        const still = blockedUrls(job).length;
+        if (still) {
+          ui.log(tag + "⚠️ " + still + " page এখনো bot-protection-এ " +
+                 "আটকানো — broken ধরা হবে না, report-এ আলাদা হিসাব " +
+                 "আসবে, health-এ কাটা হবে না।");
+        }
+        await cpSave(cp);
       }
 
       // head-check phase (broken internal/external + images)
@@ -815,7 +946,7 @@ if (typeof document !== "undefined") {
       await cpSave(cp);
       let headLeft = job.headQueue.filter((u) => !(u in job.headResults));
       while (headLeft.length) {
-        const batch = headLeft.slice(0, job.headBatch || 250);
+        const batch = headLeft.slice(0, job.gentle ? Math.min(job.headBatch || 250, GENTLE_PARAMS.headBatch) : (job.headBatch || 250));
         ui.phase(tag + "Broken link + ছবি check — " +
                  (job.headQueue.length - headLeft.length) + "/" +
                  job.headQueue.length + " URL", 3);
@@ -823,8 +954,16 @@ if (typeof document !== "undefined") {
           () => { job.headBatch = Math.max(25,
                     Math.floor((job.headBatch || 250) / 2)); },
           () => apiCall({ mode: "head_chunk", urls: batch,
-                          budget_s: 210 }, ui));
+                          budget_s: 210, ...gentleApiParams(job) }, ui));
         Object.assign(job.headResults, final.results || {});
+        if (!job.gentle && final.block_stats &&
+            shouldGentle(final.block_stats)) {
+          job.gentle = true;
+          job.headBatch = Math.min(job.headBatch || 250,
+                                   GENTLE_PARAMS.headBatch);
+          ui.log("🐢 Link check-এ site protection দিচ্ছে — gentle " +
+                 "mode-এ ধীরে চলছে।");
+        }
         await cpSave(cp);
         headLeft = job.headQueue.filter((u) => !(u in job.headResults));
         if (stopRequested) throw new Error("__STOPPED__");
@@ -842,7 +981,7 @@ if (typeof document !== "undefined") {
         try {
           final = await apiCall({ mode: "analyze", site: job.site,
             plan: job.plan, ...packed, head_results: job.headResults,
-            reduced_checks: reduced,
+            reduced_checks: reduced, gentle: job.gentle,
             limit: cp.options.limit,
             pagespeed: cp.options.pagespeed,
             psi_key: $("psiKey").value.trim() || null,
@@ -856,12 +995,13 @@ if (typeof document !== "undefined") {
                    " URL — chunk-এ check করে আবার analysis হবে");
             let left = miss.filter((u) => !(u in job.headResults));
             while (left.length) {
-              const batch = left.slice(0, job.headBatch || 250);
+              const batch = left.slice(0, job.gentle ? Math.min(job.headBatch || 250, GENTLE_PARAMS.headBatch) : (job.headBatch || 250));
               const hf = await withAutoRetry("link/image check", ui,
                 () => { job.headBatch = Math.max(25,
                           Math.floor((job.headBatch || 250) / 2)); },
                 () => apiCall({ mode: "head_chunk", urls: batch,
-                                budget_s: 210 }, ui));
+                                budget_s: 210,
+                                ...gentleApiParams(job) }, ui));
               Object.assign(job.headResults, hf.results || {});
               job.headQueue = mergeHeadQueue(job.headQueue, job.records);
               await cpSave(cp);
@@ -1015,6 +1155,7 @@ if (typeof document !== "undefined") {
       site, competitor,
       limit: parseInt($("limit").value || "0", 10),
       pagespeed: $("pagespeed").checked,
+      gentle: $("gentleMode") ? $("gentleMode").checked : false,
       themeIgnore: $("themeIgnore").checked,
       ignoreRules: $("ignoreRules").value.trim() || null,
     };
@@ -1041,7 +1182,7 @@ if (typeof document !== "undefined") {
         ui.log("ছোট site (" + plan.total + " page) — একবারেই audit হবে।");
         const final = await apiCall({
           site, competitor, limit: options.limit,
-          pagespeed: options.pagespeed,
+          pagespeed: options.pagespeed, gentle: options.gentle,
           psi_key: $("psiKey").value.trim() || null,
           theme_ignore: options.themeIgnore,
           history_snapshot: historySnapshot,
@@ -1056,8 +1197,10 @@ if (typeof document !== "undefined") {
       ui.log("বড় site (" + plan.total + " page) — auto-chunk mode: " +
              "ভাগে ভাগে audit, প্রতিটা ভাগ শেষে checkpoint save, " +
              "connection কাটলে নিজে থেকে আবার try। Tab খোলা রাখো।");
-      const jobs = [makeJob(site, plan)];
-      if (competitor) jobs.push(makeJob(competitor, compPlan));
+      const jobs = [makeJob(site, plan, options.gentle)];
+      if (competitor) {
+        jobs.push(makeJob(competitor, compPlan, options.gentle));
+      }
       const cp = makeCheckpoint(options, jobs, historySnapshot);
       await cpSave(cp);
       const finals = await runChunked(cp, ui);
