@@ -42,6 +42,7 @@ import hashlib
 import html
 import json
 import math
+import os
 import re
 import socket
 import ssl
@@ -184,13 +185,43 @@ def head_info(url, retries=2):
     return status, size, final
 
 
+_HEAD_CACHE = None
+
+
+def _head_cache():
+    """AUDIT_HEAD_CACHE env-e JSON file thakle sekhan theke agei check
+    kora HEAD result ney (dashboard chunked mode: head_chunk diye agei
+    check kore analyze-e pathay, jate combine step 5-min limit-e na
+    atke). Cache-e na thaka URL normal check hoy."""
+    global _HEAD_CACHE
+    if _HEAD_CACHE is None:
+        _HEAD_CACHE = {}
+        path = os.environ.get("AUDIT_HEAD_CACHE")
+        if path:
+            try:
+                raw = json.loads(Path(path).read_text(encoding="utf-8"))
+                _HEAD_CACHE = {u: (int(v[0]), int(v[1] or 0), v[2] or u)
+                               for u, v in raw.items()}
+            except Exception:
+                _HEAD_CACHE = {}
+    return _HEAD_CACHE
+
+
 def parallel_head(urls, workers=8):
     out = {}
     if not urls:
         return out
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        for url, res in zip(urls, ex.map(head_info, urls)):
-            out[url] = res
+    cache = _head_cache()
+    todo = []
+    for url in urls:
+        if url in cache:
+            out[url] = cache[url]
+        else:
+            todo.append(url)
+    if todo:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for url, res in zip(todo, ex.map(head_info, todo)):
+                out[url] = res
     return out
 
 
