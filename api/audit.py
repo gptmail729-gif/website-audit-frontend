@@ -7,7 +7,10 @@ Modes (req["mode"], default = single-shot, unchanged behaviour):
   (none)       {site, competitor, limit, pagespeed, psi_key,
                 theme_ignore, history_snapshot, ignore_rules}
                -> final {health, summary, report_html, history_snapshot,
-                  zip_base64, sizes}
+                  zip_base64, xlsx_base64, sizes}
+                  (report_html / xlsx_base64 inline only while the
+                  final line stays under the size cap; otherwise the
+                  dashboard extracts them from zip_base64)
   "plan"       {site, limit}
                -> {site, host, urls, total, sitemap_urls, robots_issues,
                   ai_bots, source}   (sitemap list; browser decides
@@ -429,6 +432,10 @@ def _finalise_report(workdir, emit, elapsed):
                 history_file.read_text(encoding="utf-8"))
         except Exception:
             history_snapshot = None
+    xlsx_file = report_dir / "report.xlsx"
+    xlsx_bytes = xlsx_file.read_bytes() if xlsx_file.exists() else b""
+    xlsx_b64 = base64.b64encode(xlsx_bytes).decode("ascii") \
+        if xlsx_bytes else None
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in sorted(report_dir.iterdir()):
@@ -440,14 +447,27 @@ def _finalise_report(workdir, emit, elapsed):
              "history_snapshot": history_snapshot, "zip_base64": zip_b64,
              "elapsed_s": elapsed,
              "sizes": {"report_html": len(report_html.encode("utf-8")),
-                       "zip": len(zip_bytes)}}
-    # Inline HTML only if the whole final line stays under the cap;
-    # otherwise the frontend extracts report.html from the zip.
-    if len(report_html.encode("utf-8")) + len(zip_b64) \
-            + len(summary.encode("utf-8")) <= MAX_FINAL_BYTES:
+                       "zip": len(zip_bytes),
+                       "xlsx": len(xlsx_bytes)}}
+    # Inline HTML + Excel only if the whole final line stays under
+    # the cap; the zip is essential, HTML/Excel can be extracted
+    # from it by the frontend. Excel (small) wins over HTML (big)
+    # when only one of them fits.
+    base = len(zip_b64) + len(summary.encode("utf-8"))
+    html_len = len(report_html.encode("utf-8"))
+    xlsx_len = len(xlsx_b64) if xlsx_b64 else 0
+    if base + html_len + xlsx_len <= MAX_FINAL_BYTES:
         final["report_html"] = report_html
+        final["xlsx_base64"] = xlsx_b64
+    elif xlsx_b64 and base + xlsx_len <= MAX_FINAL_BYTES:
+        final["report_html"] = None
+        final["xlsx_base64"] = xlsx_b64
+    elif base + html_len <= MAX_FINAL_BYTES:
+        final["report_html"] = report_html
+        final["xlsx_base64"] = None
     else:
         final["report_html"] = None
+        final["xlsx_base64"] = None
     emit(final)
 
 
