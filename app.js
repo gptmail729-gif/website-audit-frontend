@@ -1226,3 +1226,21 @@ if (typeof document !== "undefined") {
     }
   });
 }
+
+
+/* Day/night theme toggle (choice saved in browser) */
+(function initThemeToggle() {
+  var btn = document.getElementById('themeBtn');
+  if (!btn) return;
+  function label() {
+    btn.textContent = document.documentElement.dataset.theme === 'light'
+      ? '🌙 Night' : '☀️ Day';
+  }
+  btn.addEventListener('click', function () {
+    var t = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = t;
+    try { localStorage.setItem('audit-dashboard-theme', t); } catch (e) {}
+    label();
+  });
+  label();
+})();

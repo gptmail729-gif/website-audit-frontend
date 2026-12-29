@@ -4,10 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Website Audit — Shoe Match Toolkit</title>
+<script>(function(){try{var t=localStorage.getItem('audit-dashboard-theme');
+if(!t)t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';
+document.documentElement.dataset.theme=t;}catch(e){}})();</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="bg-orb orb1"></div><div class="bg-orb orb2"></div>
+<button class="theme-btn" id="themeBtn" type="button" aria-label="Day / night mode"></button>
 <main class="wrap">
   <header>
     <div class="logo">🔍</div>
