@@ -1249,7 +1249,24 @@ def _html_table(rows, limit=500, empty_title="Kono somossa nai",
         for k in r:
             if k not in fields and not k.startswith("_"):
                 fields.append(k)
-    head = "".join(f"<th>{html.escape(str(f).replace('_', ' '))}</th>"
+    def col_cls(f):
+        f = f.lower()
+        if any(k in f for k in ("url", "page", "example", "all_pages",
+                                "from", "to_", "target", "image", "src",
+                                "canonical", "link")):
+            return "col-url"
+        if any(k in f for k in ("action", "desc", "issue", "title",
+                                "anchor", "problem", "suggestion",
+                                "keyword", "metric", "host")):
+            return "col-wide"
+        if any(k in f for k in ("rank", "impact", "count", "affected",
+                                "effort", "status", "score", "links",
+                                "anchors", "today", "depth", "words",
+                                "similarity", "size", "sec")):
+            return "col-num"
+        return "col-mid"
+    head = "".join(f'<th class="{col_cls(f)}">'
+                   f'{html.escape(str(f).replace("_", " "))}</th>'
                    for f in fields)
     body = []
     for r in rows[:limit]:
@@ -1258,11 +1275,12 @@ def _html_table(rows, limit=500, empty_title="Kono somossa nai",
             v = r.get(f, "")
             text = html.escape(str(v))
             if isinstance(v, str) and v.startswith("http"):
-                short = text if len(text) <= 64 else text[:61] + "…"
-                cells.append(f'<td><a href="{text}" target="_blank" '
-                             f'rel="noopener">{short}</a></td>')
+                short = text if len(text) <= 52 else text[:49] + "…"
+                cells.append(f'<td class="{col_cls(f)}"><a href="{text}" '
+                             f'target="_blank" rel="noopener" '
+                             f'title="{text}">{short}</a></td>')
             else:
-                cells.append(f"<td>{text}</td>")
+                cells.append(f'<td class="{col_cls(f)}">{text}</td>')
         body.append("<tr>" + "".join(cells) + "</tr>")
     note = (f'<div class="muted" style="margin-top:10px">Prothom {limit} ta '
             f'dekhano holo, baki CSV file-e ache.</div>'
@@ -1362,98 +1380,195 @@ def premium_html(site, pages, score, score_notes, priority, stats, notes,
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SEO Audit — {html.escape(host)}</title>
+<script>(function(){{try{{var t=localStorage.getItem('audit-report-theme');
+if(!t)t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';
+document.documentElement.dataset.theme=t;}}catch(e){{
+document.documentElement.dataset.theme='dark';}}}})();</script>
 <style>
+:root{{--bg:#0b1020;--sidebar:#0e1430;--card:#141a33;--line:#232c52;
+--line2:#1c2447;--text:#e8ecf6;--muted:#9aa6c7;--nav:#c4cdea;
+--link:#93c5fd;--th-bg:#101736;--hover:#18204a;--input:#0b1020;
+--count-bg:#26305e;--count-tx:#c7d2fe;--ok-bg:#064e3b;--ok-tx:#6ee7b7;
+--clean-bg:#06281e;--clean-line:#065f46;--shadow:rgba(0,0,0,.35);
+--crit-bg:#7f1d1d;--crit-tx:#fca5a5;--high-bg:#7c2d12;--high-tx:#fdba74;
+--med-bg:#713f12;--med-tx:#fde68a;--low-bg:#1e3a5f;--low-tx:#93c5fd}}
+html[data-theme="light"]{{--bg:#f4f6fb;--sidebar:#ffffff;--card:#ffffff;
+--line:#dbe2f2;--line2:#e6ebf7;--text:#17203a;--muted:#5b6a8c;
+--nav:#33415e;--link:#1d4ed8;--th-bg:#eef2fb;--hover:#f0f4ff;
+--input:#ffffff;--count-bg:#e0e7ff;--count-tx:#3730a3;--ok-bg:#d1fae5;
+--ok-tx:#065f46;--clean-bg:#ecfdf5;--clean-line:#6ee7b7;
+--shadow:rgba(30,41,82,.14);--crit-bg:#fee2e2;--crit-tx:#991b1b;
+--high-bg:#ffedd5;--high-tx:#9a3412;--med-bg:#fef3c7;--med-tx:#92400e;
+--low-bg:#dbeafe;--low-tx:#1e40af}}
 *{{box-sizing:border-box}}
-body{{margin:0;font-family:'Segoe UI',system-ui,-apple-system,sans-serif;background:#0b1020;color:#e8ecf6}}
-a{{color:#93c5fd;text-decoration:none}}a:hover{{text-decoration:underline}}
+html,body{{max-width:100%;overflow-x:hidden}}
+body{{margin:0;font-family:'Segoe UI',system-ui,-apple-system,sans-serif;
+background:var(--bg);color:var(--text);line-height:1.5;
+transition:background .25s,color .25s}}
+a{{color:var(--link);text-decoration:none;overflow-wrap:anywhere}}
+a:hover{{text-decoration:underline}}
+a:focus-visible,button:focus-visible,input:focus-visible{{
+outline:3px solid #38bdf8;outline-offset:2px}}
 .layout{{display:flex;min-height:100vh}}
-.sidebar{{width:264px;flex:0 0 264px;background:#0e1430;border-right:1px solid #1e2750;
-  padding:22px 14px;position:sticky;top:0;height:100vh;overflow-y:auto}}
+.sidebar{{width:256px;flex:0 0 256px;background:var(--sidebar);
+border-right:1px solid var(--line);padding:20px 14px;position:sticky;
+top:0;height:100vh;overflow-y:auto;scrollbar-width:thin}}
+.brand-row{{display:flex;align-items:center;justify-content:space-between;gap:10px}}
 .brand{{font-size:19px;font-weight:800;padding:4px 10px 2px;
-  background:linear-gradient(90deg,#818cf8,#38bdf8);-webkit-background-clip:text;
-  background-clip:text;color:transparent}}
-.brand-sub{{color:#8b96bd;font-size:12px;padding:0 10px 16px;word-break:break-all}}
-.nav-item{{display:flex;justify-content:space-between;align-items:center;width:100%;
-  background:none;border:0;color:#c4cdea;font:inherit;font-size:14.5px;text-align:left;
-  padding:10px 12px;border-radius:11px;cursor:pointer;transition:all .18s ease}}
-.nav-item:hover{{background:#18204a;color:#fff;transform:translateX(3px)}}
+background:linear-gradient(90deg,#818cf8,#38bdf8);-webkit-background-clip:text;
+background-clip:text;color:transparent;white-space:nowrap}}
+.theme-btn{{flex:0 0 auto;background:var(--card);color:var(--text);
+border:1px solid var(--line);border-radius:999px;padding:7px 12px;
+font:inherit;font-size:13px;font-weight:700;cursor:pointer;white-space:nowrap}}
+.theme-btn:hover{{border-color:#6366f1}}
+.brand-sub{{color:var(--muted);font-size:12px;padding:0 10px 16px;
+overflow-wrap:anywhere}}
+.nav-list{{display:flex;flex-direction:column;gap:2px}}
+.nav-item{{display:flex;justify-content:space-between;align-items:center;
+gap:10px;width:100%;background:none;border:0;color:var(--nav);font:inherit;
+font-size:14.5px;text-align:left;padding:10px 12px;border-radius:11px;
+cursor:pointer;transition:background .18s,color .18s}}
+.nav-item:hover{{background:var(--hover);color:var(--text)}}
 .nav-item.active{{background:linear-gradient(90deg,#4f46e5,#2563eb);color:#fff;
-  box-shadow:0 8px 22px rgba(79,70,229,.4)}}
-.count{{background:#26305e;color:#c7d2fe;font-size:11.5px;font-weight:700;
-  padding:2px 8px;border-radius:999px}}
-.count.ok{{background:#064e3b;color:#6ee7b7}}
+box-shadow:0 8px 22px rgba(79,70,229,.35)}}
+.count{{background:var(--count-bg);color:var(--count-tx);font-size:11.5px;
+font-weight:700;padding:2px 8px;border-radius:999px;white-space:nowrap}}
+.count.ok{{background:var(--ok-bg);color:var(--ok-tx)}}
 .nav-item.active .count{{background:rgba(255,255,255,.22);color:#fff}}
-.main{{flex:1;padding:26px;max-width:1180px;margin:0 auto;width:100%}}
-.panel{{display:none}}
+.main{{flex:1 1 auto;min-width:0;padding:26px;max-width:1220px;
+margin:0 auto;width:100%}}
+.panel{{display:none;min-width:0}}
 .panel.active{{display:block;animation:fade .32s ease}}
 @keyframes fade{{from{{opacity:0;transform:translateY(10px)}}to{{opacity:1;transform:none}}}}
-.hero{{display:flex;gap:28px;align-items:center;flex-wrap:wrap;
-  background:linear-gradient(135deg,#4f46e5,#7c3aed 55%,#0ea5e9);
-  border-radius:24px;padding:30px 34px;box-shadow:0 24px 60px rgba(79,70,229,.35)}}
-.hero-host{{font-size:32px;font-weight:800;word-break:break-all}}
+.hero{{display:flex;gap:28px;align-items:center;flex-wrap:wrap;color:#fff;
+background:linear-gradient(135deg,#4f46e5,#7c3aed 55%,#0ea5e9);
+border-radius:24px;padding:30px 34px;box-shadow:0 24px 60px rgba(79,70,229,.35)}}
+.hero-host{{font-size:32px;font-weight:800;overflow-wrap:anywhere;line-height:1.15}}
 .hero-verdict{{font-size:18px;font-weight:600;margin:4px 0}}
 .hero-date{{color:#dbe4ff;font-size:13.5px}}
-.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin:20px 0}}
-.kpi{{background:#141a33;border:1px solid #232c52;border-radius:18px;padding:20px;
-  cursor:pointer;font:inherit;color:inherit;transition:all .18s ease}}
-.kpi:hover{{transform:translateY(-3px);border-color:#4f46e5;box-shadow:0 14px 30px rgba(0,0,0,.35)}}
+.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+gap:14px;margin:20px 0}}
+.kpi{{background:var(--card);border:1px solid var(--line);border-radius:18px;
+padding:20px;cursor:pointer;font:inherit;color:inherit;
+transition:transform .18s,border-color .18s,box-shadow .18s}}
+.kpi:hover{{transform:translateY(-3px);border-color:#6366f1;
+box-shadow:0 14px 30px var(--shadow)}}
 .kpi-num{{font-size:32px;font-weight:800}}
-.kpi-label{{color:#9aa6c7;font-size:12.5px;text-transform:uppercase;letter-spacing:.6px;margin-top:4px}}
+.kpi-label{{color:var(--muted);font-size:12.5px;text-transform:uppercase;
+letter-spacing:.6px;margin-top:4px}}
 .grid2{{display:grid;grid-template-columns:1.35fr 1fr;gap:18px}}
-.card{{background:#141a33;border:1px solid #232c52;border-radius:20px;padding:24px}}
+.card{{background:var(--card);border:1px solid var(--line);
+border-radius:20px;padding:24px;min-width:0}}
 .card h2{{margin:0 0 14px;font-size:18px}}
-.card ul{{margin:0;padding-left:19px;line-height:1.75;color:#c4cdea;font-size:14.5px}}
-.pri{{display:flex;gap:13px;align-items:center;padding:11px 0;border-bottom:1px solid #1c2447}}
+.card ul{{margin:0;padding-left:19px;line-height:1.75;color:var(--nav);
+font-size:14.5px}}
+.pri{{display:flex;gap:13px;align-items:center;flex-wrap:wrap;
+padding:11px 0;border-bottom:1px solid var(--line2)}}
 .pri:last-child{{border-bottom:0}}
-.pri-main{{flex:1;font-size:14.5px}}
-.bar{{height:6px;background:#1c2447;border-radius:99px;margin-top:7px;overflow:hidden}}
-.bar>div{{height:100%;background:linear-gradient(90deg,#f59e0b,#ef4444);border-radius:99px}}
-.pri-pages{{color:#9aa6c7;font-size:13px;white-space:nowrap}}
-.badge{{font-size:10.5px;font-weight:800;letter-spacing:.5px;padding:4px 9px;
-  border-radius:999px;text-transform:uppercase}}
-.badge.critical{{background:#7f1d1d;color:#fca5a5}}
-.badge.high{{background:#7c2d12;color:#fdba74}}
-.badge.medium{{background:#713f12;color:#fde68a}}
-.badge.low{{background:#1e3a5f;color:#93c5fd}}
-.sec-head{{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px}}
-.search{{background:#0b1020;border:1px solid #2b3768;color:#e8ecf6;border-radius:11px;
-  padding:10px 14px;font:inherit;font-size:14px;min-width:220px;height:fit-content}}
-.search:focus{{outline:2px solid #4f46e5;border-color:transparent}}
-.tbl-wrap{{overflow-x:auto;border:1px solid #1e2750;border-radius:14px}}
-table{{border-collapse:collapse;width:100%;font-size:13.5px}}
-th{{text-align:left;color:#9aa6c7;font-size:11px;text-transform:uppercase;letter-spacing:.8px;
-  padding:11px 12px;background:#101736;position:sticky;top:0}}
-td{{padding:10px 12px;border-top:1px solid #1c2447;vertical-align:top;word-break:break-word}}
-tbody tr{{transition:background .15s}}tbody tr:hover{{background:#18204a}}
-.muted{{color:#9aa6c7;font-size:13.5px}}
-.clean{{display:flex;gap:14px;align-items:center;background:#06281e;border:1px solid #065f46;
-  border-radius:14px;padding:18px}}
-.clean-icon{{width:38px;height:38px;flex:0 0 38px;border-radius:50%;background:#059669;
-  color:#fff;display:flex;align-items:center;justify-content:center;font-size:19px;font-weight:800}}
-@media(max-width:820px){{
-  .layout{{flex-direction:column}}
-  .sidebar{{width:100%;flex:none;height:auto;position:static;display:flex;flex-wrap:wrap;gap:6px}}
-  .brand,.brand-sub{{width:100%}}
-  .nav-item{{width:auto}}
-  .grid2{{grid-template-columns:1fr}}
-  .main{{padding:16px}}
+.pri-main{{flex:1 1 220px;min-width:0;font-size:14.5px}}
+.bar{{height:6px;background:var(--line2);border-radius:99px;
+margin-top:7px;overflow:hidden}}
+.bar>div{{height:100%;background:linear-gradient(90deg,#f59e0b,#ef4444);
+border-radius:99px}}
+.pri-pages{{color:var(--muted);font-size:13px;white-space:nowrap}}
+.badge{{font-size:10.5px;font-weight:800;letter-spacing:.5px;
+padding:4px 9px;border-radius:999px;text-transform:uppercase;white-space:nowrap}}
+.badge.critical{{background:var(--crit-bg);color:var(--crit-tx)}}
+.badge.high{{background:var(--high-bg);color:var(--high-tx)}}
+.badge.medium{{background:var(--med-bg);color:var(--med-tx)}}
+.badge.low{{background:var(--low-bg);color:var(--low-tx)}}
+.sec-head{{display:flex;justify-content:space-between;gap:16px;
+flex-wrap:wrap;margin-bottom:14px}}
+.search{{background:var(--input);border:1px solid var(--line);
+color:var(--text);border-radius:11px;padding:10px 14px;font:inherit;
+font-size:14px;width:min(280px,100%);height:fit-content}}
+.search:focus{{outline:2px solid #6366f1;border-color:transparent}}
+.tbl-wrap{{overflow:auto;max-width:100%;max-height:76vh;
+border:1px solid var(--line);border-radius:14px;scrollbar-width:thin;
+-webkit-overflow-scrolling:touch}}
+.tbl-wrap::-webkit-scrollbar{{height:10px;width:10px}}
+.tbl-wrap::-webkit-scrollbar-thumb{{background:var(--line);border-radius:99px}}
+table{{border-collapse:separate;border-spacing:0;width:max-content;
+min-width:100%;font-size:13.5px}}
+th{{text-align:left;color:var(--muted);font-size:11px;text-transform:uppercase;
+letter-spacing:.8px;padding:11px 12px;background:var(--th-bg);
+position:sticky;top:0;z-index:2;white-space:nowrap;
+border-bottom:1px solid var(--line)}}
+td{{padding:10px 12px;border-top:1px solid var(--line2);vertical-align:top;
+overflow-wrap:break-word;word-break:normal;line-height:1.45}}
+td:first-child,th:first-child{{border-top:0}}
+.col-url{{min-width:230px;max-width:340px}}
+.col-wide{{min-width:260px;max-width:460px}}
+.col-mid{{min-width:140px;max-width:300px}}
+.col-num{{min-width:84px;max-width:150px;white-space:nowrap}}
+tbody tr{{transition:background .15s}}tbody tr:hover{{background:var(--hover)}}
+.muted{{color:var(--muted);font-size:13.5px}}
+.clean{{display:flex;gap:14px;align-items:center;background:var(--clean-bg);
+border:1px solid var(--clean-line);border-radius:14px;padding:18px}}
+.clean-icon{{width:38px;height:38px;flex:0 0 38px;border-radius:50%;
+background:#059669;color:#fff;display:flex;align-items:center;
+justify-content:center;font-size:19px;font-weight:800}}
+@media(max-width:900px){{
+.layout{{flex-direction:column}}
+.sidebar{{width:100%;flex:none;height:auto;position:sticky;top:0;z-index:20;
+padding:12px 14px;border-right:0;border-bottom:1px solid var(--line);
+overflow:visible}}
+.brand-sub{{padding:0 10px 10px}}
+.nav-list{{flex-direction:row;overflow-x:auto;gap:6px;padding-bottom:6px;
+scrollbar-width:thin;-webkit-overflow-scrolling:touch}}
+.nav-item{{width:auto;flex:0 0 auto;padding:8px 12px;font-size:13.5px}}
+.grid2{{grid-template-columns:1fr}}
+.main{{padding:16px}}
+.card{{padding:18px}}
+.hero{{padding:24px}}
+.hero-host{{font-size:26px}}
+}}
+@media(max-width:560px){{
+.main{{padding:12px}}
+.card{{padding:15px;border-radius:16px}}
+.hero{{padding:20px;gap:16px;border-radius:18px}}
+.hero-host{{font-size:22px}}
+.kpis{{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}}
+.kpi{{padding:15px}}.kpi-num{{font-size:26px}}
+.search{{width:100%}}
+.sec-head{{flex-direction:column}}
+.col-url{{min-width:200px}}.col-wide{{min-width:220px}}
+table{{font-size:13px}}
 }}
 @media print{{
-  .sidebar,.search{{display:none}}
-  body{{background:#fff;color:#111}}
-  .panel{{display:block!important;page-break-inside:avoid;margin-bottom:22px}}
-  .card,.kpi{{background:#fff;border-color:#ddd}}
+:root{{--bg:#fff;--sidebar:#fff;--card:#fff;--line:#ddd;--line2:#eee;
+--text:#111;--muted:#444;--nav:#222;--link:#1d4ed8;--th-bg:#f3f4f6;
+--hover:#fff;--input:#fff}}
+.sidebar,.search,.theme-btn{{display:none!important}}
+.layout{{display:block}}.main{{max-width:none;padding:0}}
+.panel{{display:block!important;page-break-inside:avoid;margin-bottom:22px}}
+.tbl-wrap{{overflow:visible;max-height:none}}
+table{{width:100%}}
+.hero{{box-shadow:none}}
 }}
 </style></head><body>
 <div class="layout">
   <aside class="sidebar">
-    <div class="brand">Website Audit</div>
+    <div class="brand-row"><div class="brand">Website Audit</div>
+    <button class="theme-btn" id="themeBtn" onclick="toggleTheme()"
+      aria-label="Day / night mode"></button></div>
     <div class="brand-sub">{html.escape(host)} · {datetime.now():%d %b %Y}</div>
-    {''.join(nav)}
+    <nav class="nav-list">{''.join(nav)}</nav>
   </aside>
   <main class="main">{''.join(panels)}</main>
 </div>
 <script>
+function themeLabel(){{
+  document.getElementById('themeBtn').textContent=
+    document.documentElement.dataset.theme==='light'?'🌙 Night':'☀️ Day';
+}}
+function toggleTheme(){{
+  var t=document.documentElement.dataset.theme==='light'?'dark':'light';
+  document.documentElement.dataset.theme=t;
+  try{{localStorage.setItem('audit-report-theme',t);}}catch(e){{}}
+  themeLabel();
+}}
+themeLabel();
 function go(id){{
   document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(n=>n.classList.remove('active'));
@@ -3481,30 +3596,55 @@ def compare_report(a, b):
     doc = f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Compare — {html.escape(a['host'])} vs {html.escape(b['host'])}</title>
+<script>(function(){{try{{var t=localStorage.getItem('audit-report-theme');
+if(!t)t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';
+document.documentElement.dataset.theme=t;}}catch(e){{}}}})();</script>
 <style>
-*{{box-sizing:border-box}}body{{margin:0;font-family:'Segoe UI',system-ui,sans-serif;background:#0b1020;color:#e8ecf6}}
+:root{{--bg:#0b1020;--card:#141a33;--line:#232c52;--line2:#1c2447;
+--text:#e8ecf6;--muted:#9aa6c7;--link:#93c5fd;--win:#6ee7b7}}
+html[data-theme="light"]{{--bg:#f4f6fb;--card:#fff;--line:#dbe2f2;
+--line2:#e6ebf7;--text:#17203a;--muted:#5b6a8c;--link:#1d4ed8;--win:#047857}}
+*{{box-sizing:border-box}}html,body{{max-width:100%;overflow-x:hidden}}
+body{{margin:0;font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text)}}
+.theme-btn{{position:fixed;top:14px;right:14px;z-index:10;background:var(--card);
+color:var(--text);border:1px solid var(--line);border-radius:999px;
+padding:8px 14px;font:inherit;font-weight:700;cursor:pointer}}
+.tbl-wrap{{overflow-x:auto;max-width:100%}}
+@media(max-width:640px){{.sites{{grid-template-columns:1fr!important}}
+.hero h1{{font-size:23px!important;overflow-wrap:anywhere}}
+.wrap{{padding:18px 12px 44px!important}}table{{min-width:520px}}}}
+@media print{{.theme-btn{{display:none}}body{{background:#fff;color:#111}}}}
 .wrap{{max-width:1000px;margin:0 auto;padding:28px 20px 60px}}
 .hero{{background:linear-gradient(135deg,#4f46e5,#7c3aed 55%,#0ea5e9);border-radius:24px;padding:34px;text-align:center;box-shadow:0 24px 60px rgba(79,70,229,.35)}}
 .hero h1{{margin:0 0 8px;font-size:30px}}.verdict{{font-size:19px;font-weight:700}}
 .sites{{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin:22px 0}}
-.site{{background:#141a33;border:1px solid #232c52;border-radius:20px;padding:26px;text-align:center}}
-.host{{font-size:17px;font-weight:700;color:#93c5fd;word-break:break-all}}
-.big{{font-size:58px;font-weight:800;margin:8px 0}}.big span{{font-size:20px;color:#9aa6c7}}
-.muted{{color:#9aa6c7;font-size:13px}}
-.panel{{background:#141a33;border:1px solid #232c52;border-radius:20px;padding:24px}}
+.site{{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:26px;text-align:center}}
+.host{{font-size:17px;font-weight:700;color:var(--link);word-break:break-all}}
+.big{{font-size:58px;font-weight:800;margin:8px 0}}.big span{{font-size:20px;color:var(--muted)}}
+.muted{{color:var(--muted);font-size:13px}}
+.panel{{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:24px}}
 table{{border-collapse:collapse;width:100%;font-size:14.5px}}
-th{{text-align:left;color:#9aa6c7;font-size:11px;text-transform:uppercase;letter-spacing:1px;padding:10px;border-bottom:1px solid #232c52}}
-td{{padding:12px 10px;border-bottom:1px solid #1c2447}}
-td.win{{color:#6ee7b7;font-weight:800}}
-</style></head><body><div class="wrap">
+th{{text-align:left;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:1px;padding:10px;border-bottom:1px solid var(--line)}}
+td{{padding:12px 10px;border-bottom:1px solid var(--line2)}}
+td.win{{color:var(--win);font-weight:800}}
+</style></head><body>
+<button class="theme-btn" id="themeBtn" onclick="toggleTheme()"></button>
+<div class="wrap">
 <div class="hero"><h1>{html.escape(a['host'])} vs {html.escape(b['host'])}</h1>
 <div class="verdict">{html.escape(verdict)}</div>
 <div class="muted" style="color:#dbe4ff">{datetime.now():%d %B %Y, %H:%M}</div></div>
 <div class="sites">{card(a, wins_a)}{card(b, wins_b)}</div>
-<div class="panel"><table>
+<div class="panel"><div class="tbl-wrap"><table>
 <tr><th>Metric</th><th>{html.escape(a['host'])}</th><th>{html.escape(b['host'])}</th><th>Winner</th></tr>
-{trs}</table></div>
-</div></body></html>"""
+{trs}</table></div></div>
+</div><script>
+function themeLabel(){{document.getElementById('themeBtn').textContent=
+document.documentElement.dataset.theme==='light'?'🌙 Night':'☀️ Day';}}
+function toggleTheme(){{var t=document.documentElement.dataset.theme==='light'?'dark':'light';
+document.documentElement.dataset.theme=t;
+try{{localStorage.setItem('audit-report-theme',t);}}catch(e){{}}themeLabel();}}
+themeLabel();
+</script></body></html>"""
     (outdir / "report.html").write_text(doc, encoding="utf-8")
     print("\n" + "=" * 60)
     print(summary)
