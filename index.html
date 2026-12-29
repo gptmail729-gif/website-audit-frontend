@@ -12,6 +12,23 @@ document.documentElement.dataset.theme=t;}catch(e){}})();</script>
 <body>
 <div class="bg-orb orb1"></div><div class="bg-orb orb2"></div>
 <button class="theme-btn" id="themeBtn" type="button" aria-label="Day / night mode"></button>
+<div class="layout">
+<aside class="library card glass" id="librarySidebar">
+  <button class="library-toggle" id="libraryToggle" type="button">
+    🗂️ আগের Audit <span id="libraryCount"></span>
+    <span class="library-chevron">▾</span>
+  </button>
+  <div class="library-body">
+    <p class="muted">প্রতি audit শেষ হলেই তার HTML + Excel এখানে জমা
+      হবে। সর্বোচ্চ ১০টা থাকে, তার বেশি হলে সবচেয়ে পুরনোটা নিজে থেকে
+      মুছে যাবে। এই browser-এই save থাকে — অন্য browser/phone-এ
+      দেখা যাবে না, browser-এর data মুছলে এগুলোও মুছে যাবে।</p>
+    <p id="libraryMsg" class="library-msg"></p>
+    <div id="libraryList" class="library-list">
+      <div class="empty">আগের audit লোড হচ্ছে…</div>
+    </div>
+  </div>
+</aside>
 <main class="wrap">
   <header>
     <div class="logo">🔍</div>
@@ -140,6 +157,7 @@ document.documentElement.dataset.theme=t;}catch(e){}})();</script>
 
   <footer>Dashboard + audit engine দুটোই Vercel-এ · Audit read-only, site-এ কিছু বদলায় না</footer>
 </main>
+</div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script src="app.js"></script>
 </body>

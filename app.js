@@ -105,6 +105,41 @@ function parseFixQueueCount(summary) {
   return m ? parseInt(m[1], 10) : null;
 }
 
+/* ---------- audit library (left sidebar, pure helpers) ---------- */
+// Every finished audit's HTML + Excel is kept in IndexedDB in this
+// browser (max LIBRARY_MAX, oldest auto-removed). Pure list logic
+// here so it can be unit-tested in node.
+const LIBRARY_MAX = 10;
+
+function sortLibrary(entries) {
+  return [...(entries || [])].sort((a, b) =>
+    String(b.date || "").localeCompare(String(a.date || "")) ||
+    (b.id || 0) - (a.id || 0));
+}
+// Newest first, cap at max; returns what to keep and what to delete.
+function capLibrary(entries, max) {
+  const sorted = sortLibrary(entries);
+  const lim = max || LIBRARY_MAX;
+  return { kept: sorted.slice(0, lim), removed: sorted.slice(lim) };
+}
+function removeFromLibrary(entries, id) {
+  return (entries || []).filter((e) => e.id !== id);
+}
+function libraryFileName(site, dateIso, ext) {
+  let host = String(site || "audit");
+  try { host = new URL(host).hostname; } catch { /* keep raw */ }
+  host = host.replace(/[^a-z0-9.-]+/gi, "-").replace(/^-+|-+$/g, "")
+         || "audit";
+  const day = String(dateIso || "").slice(0, 10) || "audit";
+  return host + "-" + day + "." + ext;
+}
+function formatBytes(n) {
+  if (!n && n !== 0) return "";
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
+  return (n / (1024 * 1024)).toFixed(1) + " MB";
+}
+
 // Browser compare of two snapshots, same key logic as engine
 // compare_history: new = in new not old, fixed = in old not new.
 function compareSnapshots(oldSnap, newSnap) {
@@ -291,7 +326,9 @@ if (typeof module !== "undefined" && module.exports) {
     mergeHeadQueue, checkpointSummary,
     BLOCKED_STATUSES, GENTLE_PARAMS, blockStats, shouldGentle,
     gentleApiParams, blockedUrls, applyRecheckResult,
-    ensureJobDefaults };
+    ensureJobDefaults,
+    LIBRARY_MAX, sortLibrary, capLibrary, removeFromLibrary,
+    libraryFileName, formatBytes };
 }
 
 /* ---------- browser UI ---------- */
@@ -339,24 +376,32 @@ if (typeof document !== "undefined") {
     }
     return null;
   }
-  function storeAudit(site, final) {
-    if (!final.history_snapshot) return;
-    const entry = {
-      id: Date.now(),
-      date: new Date().toISOString(),
-      site,
-      health: final.health ?? null,
-      fixQueue: parseFixQueueCount(final.summary),
-      summary: (final.summary || "").slice(0, 6000),
-      snapshot: slimSnapshot(final.history_snapshot),
-    };
-    const list = [entry, ...loadStored()].slice(0, 2);
-    const saved = saveStored(list);
-    if (!saved) {
-      msg("Audit শেষ, কিন্তু browser storage ভরা বলে save হয়নি — " +
-          "history file download করে রেখে দাও।");
+  async function storeAudit(site, final, competitor, libraryOnly) {
+    // One id/date shared by last-2 entry and library entry, so
+    // deleting from the library also clears the last-2 card.
+    const preset = { id: Date.now(), date: new Date().toISOString() };
+    // Last-2 compare card keeps the main site only; the library
+    // (below) saves every audit, competitor included.
+    if (final.history_snapshot && !libraryOnly) {
+      const entry = {
+        id: preset.id,
+        date: preset.date,
+        site,
+        health: final.health ?? null,
+        fixQueue: parseFixQueueCount(final.summary),
+        summary: (final.summary || "").slice(0, 6000),
+        snapshot: slimSnapshot(final.history_snapshot),
+      };
+      const list = [entry, ...loadStored()].slice(0, 2);
+      const saved = saveStored(list);
+      if (!saved) {
+        msg("Audit শেষ, কিন্তু browser storage ভরা বলে save হয়নি — " +
+            "history file download করে রেখে দাও।");
+      }
+      renderStored();
     }
-    renderStored();
+    // Left-sidebar library: HTML + Excel files in IndexedDB.
+    await addToLibrary(site, final, competitor, preset);
   }
   function fmtDate(iso) {
     try {
@@ -441,6 +486,244 @@ if (typeof document !== "undefined") {
     $("pendingHistory").hidden = true;
   });
   renderStored();
+
+  /* ----- audit library: left sidebar, HTML+Excel in IndexedDB ----- */
+  const LIB_MIGRATED_KEY = "websiteAuditLibraryMigratedV1";
+  let libraryEntries = [];
+  let librarySelectedId = null;
+  let librarySeq = 0;
+  function libMsg(t) {
+    const el = $("libraryMsg");
+    if (el) el.textContent = t || "";
+  }
+  async function libLoadAll() {
+    try {
+      return sortLibrary(
+        await idbOp("readonly", (st) => st.getAll(), "library") || []);
+    } catch { return null; }
+  }
+  async function libPut(entry) {
+    await idbOp("readwrite", (st) => st.put(entry), "library");
+  }
+  async function libDelete(id) {
+    await idbOp("readwrite", (st) => st.delete(id), "library");
+  }
+  // Quota-safe save: full files -> HTML only -> meta only.
+  async function libSaveEntry(entry) {
+    const attempts = [
+      entry,
+      { ...entry, xlsx: null, xlsxSize: 0 },
+      { ...entry, xlsx: null, xlsxSize: 0, html: null, htmlSize: 0 },
+    ];
+    let lastErr = null;
+    for (const a of attempts) {
+      try { await libPut(a); return a; } catch (e) { lastErr = e; }
+    }
+    throw lastErr || new Error("library save failed");
+  }
+  async function extractReportFiles(final) {
+    let html = final.report_html || null;
+    let xlsx = final.xlsx_base64
+      ? b64ToBlob(final.xlsx_base64,
+          "application/vnd.openxmlformats-officedocument" +
+          ".spreadsheetml.sheet")
+      : null;
+    if ((!html || !xlsx) && final.zip_base64 && window.JSZip) {
+      try {
+        const zip = await JSZip.loadAsync(
+          b64ToBlob(final.zip_base64, "application/zip"));
+        if (!html) {
+          const e = zip.file("report.html");
+          if (e) html = await e.async("string");
+        }
+        if (!xlsx) {
+          const e = zip.file("report.xlsx");
+          if (e) xlsx = await e.async("blob");
+        }
+      } catch { /* files stay missing, meta still saved */ }
+    }
+    return { html, xlsx };
+  }
+  async function addToLibrary(site, final, competitor, preset) {
+    const { html, xlsx } = await extractReportFiles(final);
+    librarySeq += 1;
+    let id = preset ? preset.id : Date.now();
+    while (libraryEntries.some((e) => e.id === id)) id += 1;
+    const entry = {
+      id,
+      date: preset ? preset.date : new Date().toISOString(),
+      site,
+      competitor: competitor || null,
+      health: final.health ?? null,
+      fixQueue: parseFixQueueCount(final.summary),
+      pages: final.history_snapshot?.pages_checked ?? null,
+      summary: (final.summary || "").slice(0, 6000),
+      snapshot: final.history_snapshot
+        ? slimSnapshot(final.history_snapshot) : null,
+      html, xlsx,
+      htmlSize: html ? new Blob([html]).size : 0,
+      xlsxSize: xlsx ? xlsx.size : 0,
+    };
+    try {
+      const saved = await libSaveEntry(entry);
+      if (saved !== entry) {
+        libMsg("⚠️ Browser storage-এ জায়গা কম — এই audit-এর " +
+          (!saved.html ? "HTML+Excel file" : "Excel file") +
+          " save হয়নি, শুধু তথ্য আছে। পুরনো audit মুছে জায়গা করো।");
+      }
+      const all = await libLoadAll();
+      if (all) {
+        const { kept, removed } = capLibrary(all, LIBRARY_MAX);
+        for (const r of removed) {
+          try { await libDelete(r.id); } catch { /* already gone */ }
+        }
+        libraryEntries = kept;
+        if (removed.length) {
+          libMsg("সবচেয়ে পুরনো " + removed.length +
+            "টা audit নিজে থেকে মুছে গেছে (সর্বোচ্চ " +
+            LIBRARY_MAX + "টা থাকে)।");
+        }
+      }
+    } catch {
+      libMsg("⚠️ এই browser-এ audit list save হয়নি (storage " +
+        "বন্ধ/ভরা) — report zip download করে রেখে দাও।");
+    }
+    renderLibrary();
+  }
+  function renderLibrary() {
+    const box = $("libraryList");
+    if (!box) return;
+    const count = $("libraryCount");
+    if (count) {
+      count.textContent = libraryEntries.length
+        ? "(" + libraryEntries.length + ")" : "";
+    }
+    if (!libraryEntries.length) {
+      box.innerHTML = '<div class="empty">এখনো কোনো audit save ' +
+        "নেই — একটা audit শেষ হলেই তার HTML+Excel এখানে জমা হবে।</div>";
+      return;
+    }
+    box.innerHTML = libraryEntries.map((e) => `
+      <div class="lib-item${e.id === librarySelectedId ? " selected" : ""}">
+        <button type="button" class="lib-head" data-lib-act="toggle"
+          data-id="${e.id}" title="Summary দেখো/লুকাও">
+          <span class="lib-site">${esc(e.site)}` +
+          `${e.competitor ? " ⚖️ " + esc(e.competitor) : ""}</span>
+          <span class="lib-health">${e.health ?? "–"}<small>/100</small></span>
+        </button>
+        <div class="lib-meta muted">${esc(fmtDate(e.date))}` +
+        `${e.pages ? " · " + e.pages + " page" : ""}` +
+        `${e.fixQueue != null ? " · fix queue " + e.fixQueue : ""}</div>
+        ${e.html || e.xlsx
+          ? `<div class="lib-meta muted">` +
+            `${e.html ? "HTML " + formatBytes(e.htmlSize) : ""}` +
+            `${e.html && e.xlsx ? " · " : ""}` +
+            `${e.xlsx ? "Excel " + formatBytes(e.xlsxSize) : ""}</div>`
+          : '<div class="lib-meta lib-nofile">file নেই (আগের save — ' +
+            "শুধু তথ্য আছে)</div>"}
+        <div class="lib-actions">
+          <button data-lib-act="html" data-id="${e.id}"` +
+          `${e.html ? "" : " disabled"}>📊 HTML খোলো</button>
+          <button data-lib-act="xlsx" data-id="${e.id}"` +
+          `${e.xlsx ? "" : " disabled"}>⬇️ Excel</button>
+          ${e.snapshot
+            ? `<button data-lib-act="use" data-id="${e.id}">` +
+              "compare-এ ব্যবহার</button>" : ""}
+          <button data-lib-act="del" data-id="${e.id}" class="lib-del"
+            title="মুছে ফেলো" aria-label="মুছে ফেলো">🗑️</button>
+        </div>
+        ${e.id === librarySelectedId && e.summary
+          ? `<pre class="lib-summary">${esc(e.summary)}</pre>` : ""}
+      </div>`).join("");
+  }
+  const libraryListEl = $("libraryList");
+  if (libraryListEl) {
+    libraryListEl.addEventListener("click", async (ev) => {
+      const btn = ev.target.closest("button[data-lib-act]");
+      if (!btn || btn.disabled) return;
+      const id = Number(btn.dataset.id);
+      const entry = libraryEntries.find((e) => e.id === id);
+      if (!entry) return;
+      const act = btn.dataset.libAct;
+      if (act === "toggle") {
+        librarySelectedId = librarySelectedId === id ? null : id;
+        renderLibrary();
+      } else if (act === "html" && entry.html) {
+        const url = URL.createObjectURL(
+          new Blob([entry.html], { type: "text/html" }));
+        window.open(url, "_blank");
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      } else if (act === "xlsx" && entry.xlsx) {
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(entry.xlsx);
+        a.download = libraryFileName(entry.site, entry.date, "xlsx");
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      } else if (act === "use" && entry.snapshot) {
+        pendingHistory = entry.snapshot;
+        pendingLabel = fmtDate(entry.date) + " · " + entry.site;
+        $("pendingHistoryText").textContent =
+          "পরের audit-এ compare হবে এই history দিয়ে: " + pendingLabel;
+        $("pendingHistory").hidden = false;
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        msg("ঠিক আছে — এখন Audit চাপলেই আগেরটার সাথে compare হবে।");
+      } else if (act === "del") {
+        if (!confirm("এই audit-টা মুছে ফেলবে? " +
+                     "তার HTML+Excel file-ও মুছে যাবে।")) return;
+        try { await libDelete(id); } catch { /* list still updates */ }
+        libraryEntries = removeFromLibrary(libraryEntries, id);
+        if (librarySelectedId === id) librarySelectedId = null;
+        // Same entry may sit in the last-2 compare card: drop there too.
+        const stored = loadStored().filter((e) => e.id !== id);
+        saveStored(stored);
+        renderStored();
+        renderLibrary();
+        libMsg("মুছে ফেলা হয়েছে।");
+      }
+    });
+  }
+  const libraryToggleEl = $("libraryToggle");
+  if (libraryToggleEl) {
+    libraryToggleEl.addEventListener("click", () => {
+      const side = $("librarySidebar");
+      if (side) side.classList.toggle("open");
+    });
+  }
+  async function initLibrary() {
+    let all = await libLoadAll();
+    if (all === null) {
+      libMsg("⚠️ এই browser-এ IndexedDB নেই — আগের audit-এর " +
+        "HTML+Excel save হবে না, zip download করে রেখে দাও।");
+      renderLibrary();
+      return;
+    }
+    // One-time migration of the old last-2 entries (meta+snapshot
+    // only, no files). Flag stops deleted entries coming back.
+    if (!localStorage.getItem(LIB_MIGRATED_KEY)) {
+      try { localStorage.setItem(LIB_MIGRATED_KEY, "1"); } catch { /* ok */ }
+      const have = new Set(all.map((e) => e.id));
+      for (const e of loadStored()) {
+        if (have.has(e.id)) continue;
+        const entry = {
+          id: e.id, date: e.date, site: e.site, competitor: null,
+          health: e.health ?? null, fixQueue: e.fixQueue ?? null,
+          pages: e.snapshot?.pages_checked ?? null,
+          summary: e.summary || "", snapshot: e.snapshot || null,
+          html: null, xlsx: null, htmlSize: 0, xlsxSize: 0,
+          migrated: true,
+        };
+        try { await libPut(entry); all.push(entry); } catch { /* skip */ }
+      }
+      const { kept, removed } = capLibrary(all, LIBRARY_MAX);
+      for (const r of removed) {
+        try { await libDelete(r.id); } catch { /* already gone */ }
+      }
+      all = kept;
+    }
+    libraryEntries = sortLibrary(all);
+    renderLibrary();
+  }
+  initLibrary();
 
   /* ----- compare ----- */
   async function snapshotFrom(selectId, fileId) {
@@ -583,20 +866,31 @@ if (typeof document !== "undefined") {
   function idbOpen() {
     return new Promise((resolve, reject) => {
       if (!window.indexedDB) return reject(new Error("no idb"));
-      const rq = indexedDB.open("websiteAuditDB", 1);
-      rq.onupgradeneeded = () => rq.result.createObjectStore("kv");
+      // v2 adds the audit library store; v1 checkpoint ("kv") kept.
+      const rq = indexedDB.open("websiteAuditDB", 2);
+      rq.onupgradeneeded = () => {
+        const db = rq.result;
+        if (!db.objectStoreNames.contains("kv")) {
+          db.createObjectStore("kv");
+        }
+        if (!db.objectStoreNames.contains("library")) {
+          db.createObjectStore("library", { keyPath: "id" });
+        }
+      };
       rq.onsuccess = () => resolve(rq.result);
       rq.onerror = () => reject(rq.error);
+      rq.onblocked = () => reject(new Error("idb blocked"));
     });
   }
-  async function idbOp(mode, fn) {
+  async function idbOp(mode, fn, store) {
     const db = await idbOpen();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction("kv", mode);
-      const rq = fn(tx.objectStore("kv"));
+      const tx = db.transaction(store || "kv", mode);
+      const rq = fn(tx.objectStore(store || "kv"));
       rq.onsuccess = () => resolve(rq.result);
       rq.onerror = () => reject(rq.error);
       tx.oncomplete = () => db.close();
+      tx.onerror = () => reject(tx.error);
     });
   }
   async function cpSave(cp) {
@@ -1042,8 +1336,14 @@ if (typeof document !== "undefined") {
     ui.phase("Audit শেষ ✅", 6);
     await cpClear();
     hideResumeBanner();
+    // Library: save every audit finished in this session (main +
+    // competitor), each with its own HTML+Excel.
+    for (let i = 0; i < finals.length; i++) {
+      if (finals[i]) {
+        await storeAudit(cp.jobs[i].site, finals[i], null, i > 0);
+      }
+    }
     if (main) {
-      storeAudit(cp.options.site, main);
       await showResult(main, cp.options.site,
                        (Date.now() - ui.startedAt) / 1000);
     } else if (cp.jobs[0].resultSummary) {
@@ -1190,7 +1490,7 @@ if (typeof document !== "undefined") {
         }, ui);
         ui.finish();
         ui.phase("Audit শেষ ✅", 6);
-        storeAudit(site, final);
+        await storeAudit(site, final, competitor);
         await showResult(final, site, (Date.now() - ui.startedAt) / 1000);
         return;
       }
@@ -1230,6 +1530,7 @@ if (typeof document !== "undefined") {
 
 /* Day/night theme toggle (choice saved in browser) */
 (function initThemeToggle() {
+  if (typeof document === 'undefined') return;  // node unit tests
   var btn = document.getElementById('themeBtn');
   if (!btn) return;
   function label() {
