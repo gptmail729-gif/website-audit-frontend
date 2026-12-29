@@ -228,3 +228,35 @@ html[data-theme="light"] .lib-actions button:hover:not(:disabled){
   .library.open .library-chevron{transform:rotate(180deg)}
 }
 @media(max-width:560px){.layout{padding-top:52px}}
+
+/* In-page confirm modal (native confirm dialog-এর বদলে) */
+body.modal-open{overflow:hidden}
+.modal-backdrop{position:fixed;inset:0;z-index:100;display:flex;
+  align-items:center;justify-content:center;padding:18px;
+  background:rgba(4,7,20,.62);backdrop-filter:blur(4px);
+  -webkit-backdrop-filter:blur(4px);animation:modalFade .18s ease both}
+@keyframes modalFade{from{opacity:0}to{opacity:1}}
+.modal-box{width:100%;max-width:420px;border-radius:20px;padding:24px;
+  color:var(--text);background:rgba(22,29,58,.96);
+  animation:rise .25s ease both}
+.modal-title{margin:0 0 8px;font-size:1.2rem}
+.modal-text{margin:0;color:var(--muted);line-height:1.55}
+.modal-actions{display:flex;gap:10px;margin-top:20px}
+.modal-btn{flex:1;padding:12px 14px;border-radius:12px;cursor:pointer;
+  font:inherit;font-weight:700;border:1px solid var(--line);
+  transition:.2s}
+.modal-btn:focus-visible{outline:3px solid var(--accent2);
+  outline-offset:2px}
+.modal-cancel{background:rgba(255,255,255,.08);color:#e6ebff}
+.modal-cancel:hover{background:rgba(255,255,255,.16)}
+.modal-danger{background:linear-gradient(135deg,#be123c,#e11d48);
+  color:#fff;border-color:transparent;
+  box-shadow:0 8px 22px rgba(225,29,72,.35)}
+.modal-danger:hover{background:linear-gradient(135deg,#9f1239,#be123c)}
+.modal-ok{background:linear-gradient(135deg,var(--accent),var(--accent2));
+  color:#fff;border-color:transparent}
+html[data-theme="light"] .modal-backdrop{background:rgba(30,41,82,.42)}
+html[data-theme="light"] .modal-box{background:rgba(255,255,255,.97)}
+html[data-theme="light"] .modal-cancel{background:#eef2fb;color:#26324f}
+html[data-theme="light"] .modal-cancel:hover{background:#e0e7ff}
+@media(max-width:480px){.modal-actions{flex-direction:column-reverse}}

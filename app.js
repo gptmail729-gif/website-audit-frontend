@@ -335,6 +335,77 @@ if (typeof module !== "undefined" && module.exports) {
 if (typeof document !== "undefined") {
   const $ = (id) => document.getElementById(id);
   const msg = (t) => { $("msg").textContent = t || ""; };
+
+  /* ----- in-page confirm modal (native confirm dialog বাদ:
+     browser automation ওটা auto-cancel করে, দেখতেও ভালো না) ----- */
+  let confirmOpen = false;
+  function showConfirm(opts) {
+    const o = opts || {};
+    return new Promise((resolve) => {
+      if (confirmOpen) { resolve(false); return; }
+      confirmOpen = true;
+      const prevFocus = document.activeElement;
+      const backdrop = document.createElement("div");
+      backdrop.className = "modal-backdrop";
+      const box = document.createElement("div");
+      box.className = "modal-box glass";
+      box.setAttribute("role", "alertdialog");
+      box.setAttribute("aria-modal", "true");
+      box.setAttribute("aria-labelledby", "modalTitle");
+      box.setAttribute("aria-describedby", "modalText");
+      const title = document.createElement("h2");
+      title.id = "modalTitle";
+      title.className = "modal-title";
+      title.textContent = o.title || "নিশ্চিত তো?";
+      const text = document.createElement("p");
+      text.id = "modalText";
+      text.className = "modal-text";
+      text.textContent = o.message || "";
+      const actions = document.createElement("div");
+      actions.className = "modal-actions";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "modal-btn modal-cancel";
+      cancelBtn.textContent = o.cancelText || "না, থাক";
+      const okBtn = document.createElement("button");
+      okBtn.type = "button";
+      okBtn.className = "modal-btn " +
+        (o.danger === false ? "modal-ok" : "modal-danger");
+      okBtn.textContent = o.confirmText || "হ্যাঁ";
+      actions.append(cancelBtn, okBtn);
+      box.append(title, text, actions);
+      backdrop.appendChild(box);
+      document.body.appendChild(backdrop);
+      document.body.classList.add("modal-open");
+      let done = false;
+      const finish = (val) => {
+        if (done) return;
+        done = true;
+        confirmOpen = false;
+        document.removeEventListener("keydown", onKey, true);
+        backdrop.remove();
+        document.body.classList.remove("modal-open");
+        if (prevFocus && prevFocus.focus) prevFocus.focus();
+        resolve(val);
+      };
+      const onKey = (ev) => {
+        if (ev.key === "Escape") { ev.preventDefault(); finish(false); }
+        else if (ev.key === "Tab") {
+          // Focus modal-এর ভেতরেই রাখো (cancel <-> confirm)।
+          ev.preventDefault();
+          (document.activeElement === okBtn ? cancelBtn : okBtn).focus();
+        }
+      };
+      document.addEventListener("keydown", onKey, true);
+      backdrop.addEventListener("mousedown", (ev) => {
+        if (ev.target === backdrop) finish(false);
+      });
+      cancelBtn.addEventListener("click", () => finish(false));
+      okBtn.addEventListener("click", () => finish(true));
+      // Default focus cancel-এ: ভুল করে Enter চাপলেও delete হবে না।
+      cancelBtn.focus();
+    });
+  }
   const STORE_KEY = "websiteAuditLast2V1";
   let pendingHistory = null;   // stored snapshot chosen for next run
   let pendingLabel = "";
@@ -668,8 +739,14 @@ if (typeof document !== "undefined") {
         window.scrollTo({ top: 0, behavior: "smooth" });
         msg("ঠিক আছে — এখন Audit চাপলেই আগেরটার সাথে compare হবে।");
       } else if (act === "del") {
-        if (!confirm("এই audit-টা মুছে ফেলবে? " +
-                     "তার HTML+Excel file-ও মুছে যাবে।")) return;
+        const sure = await showConfirm({
+          title: "🗑️ Audit মুছে ফেলবে?",
+          message: "এই audit-টা মুছে ফেলবে? " +
+            "তার HTML+Excel file-ও মুছে যাবে।",
+          confirmText: "হ্যাঁ, মুছে ফেলো",
+          cancelText: "না, থাক",
+        });
+        if (!sure) return;
         try { await libDelete(id); } catch { /* list still updates */ }
         libraryEntries = removeFromLibrary(libraryEntries, id);
         if (librarySelectedId === id) librarySelectedId = null;
