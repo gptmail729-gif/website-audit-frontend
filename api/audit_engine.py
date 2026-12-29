@@ -87,6 +87,13 @@ RETRYABLE = {202, 403, 429, 500, 502, 503, 504}
 # atkeche. Broken/page-error hisebe gonona hobe na (gentle mode,
 # 2026-12-22 colorofshoes 503/202).
 BLOCKED_STATUSES = {202, 403, 429, 503}
+# False-result fix (2026-12-25, Saykat approved):
+SLOW_THRESHOLD_S = 2.5          # slow flag: dubar mepe duibari beshi hole
+CANNIB_TITLE_THRESHOLD = 0.8    # title/H1 token Jaccard
+CANNIB_CONTENT_THRESHOLD = 0.15  # content shingle Jaccard (boilerplate bad)
+WEAK_BRIDGE_NEW_DAYS = 2        # lastmod <2 din: sotti notun post bridge-e dhora na
+# (14 din chilo; lastmod=modification bole daily edit-e pray sob
+# page bad jeto - 2026-12-25 shoematch-e 244/313 - tai 2 din)
 # Gentle mode: dhire crawl (kom worker, delay, lomba retry backoff).
 # CLI --gentle ba AUDIT_GENTLE=1 env, ba auto-detect-e chalu hoy.
 GENTLE = {"on": os.environ.get("AUDIT_GENTLE") == "1"}
@@ -205,6 +212,30 @@ def head_info(url, retries=None):
                 RETRY_STATS["recovered"] += 1
             break
     return status, size, final
+
+
+def _remeasure_response(url):
+    """Slow page-er ditiyo map: halka GET (Range, prothom 2KB) diye
+    response time abar mapa. Ekbar network deri holei 'slow' bola
+    false result (2026-12-25 fix) - tai audit_page sudhu tokhoni
+    slow flag dey jokhon ditiyo map-o threshold-er beshi.
+    Retry nai (ekta extra request-i jothesto), gentle mode-e delay
+    soho. Returns (status, seconds)."""
+    if GENTLE["on"]:
+        time.sleep(0.7)
+    req = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT,
+                      "Accept-Encoding": "identity",
+                      "Range": "bytes=0-2047"})
+    start = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            r.read(2048)
+            return r.status, time.time() - start
+    except urllib.error.HTTPError as e:
+        return e.code, time.time() - start
+    except Exception:
+        return 0, time.time() - start
 
 
 _HEAD_CACHE = None
@@ -609,7 +640,9 @@ def audit_page(url, site_host):
     page = {"url": url, "status": status, "final_url": final,
             "redirected": "yes" if norm_url(final) != norm_url(url) else "",
             "redirect_chain": len(chain),
-            "response_sec": round(secs, 2), "size_kb": round(len(body) / 1024),
+            "response_sec": round(secs, 2), "response_sec_2": "",
+            "slow_confirmed": "",
+            "size_kb": round(len(body) / 1024),
             "title": "", "title_len": 0, "meta_len": 0, "canonical_ok": "",
             "noindex": "", "h1_count": 0, "h1": "", "h2_count": 0,
             "word_count": 0, "images": 0, "images_no_alt": 0,
@@ -735,22 +768,36 @@ def audit_page(url, site_host):
                                     if t == "h2").items() if n > 1]
     if dup_h2:
         iss.append(f"duplicate H2 ({len(dup_h2)})")
-    if page["word_count"] < 300:
+    # Listing page (tag/category/author/homepage/search/pagination)
+    # e thin/alt/schema asol dosh na (post list dekhay, nijer content
+    # na) - issue/health theke bad (2026-12-25 fix). Page list +
+    # link graph-e thake.
+    listing = is_listing_page(url)
+    if page["word_count"] < 300 and not listing:
         iss.append(f"thin content ({page['word_count']} words)")
-    if page["images_no_alt"]:
+    if page["images_no_alt"] and not listing:
         iss.append(f"{page['images_no_alt']} image alt missing/empty")
     no_dim = sum(1 for i in parser.images if not (i["width"] and i["height"]))
     if parser.images and no_dim == len(parser.images):
         iss.append("kono chobitei width/height nai (CLS risk)")
     if page["body_internal_links"] == 0:
         iss.append("body te 0 internal link")
-    if page["response_sec"] > 2.5:
-        iss.append(f"slow ({page['response_sec']}s)")
+    if page["response_sec"] > SLOW_THRESHOLD_S:
+        # Double-measure: ditiyo map-o beshi holei slow. Chunked
+        # mode-e eta crawl_chunk-er bhetorei hoy (budget guard
+        # remaining ferot dey), analyze-e live check hoy na.
+        st2, secs2 = _remeasure_response(url)
+        page["response_sec_2"] = round(secs2, 2)
+        if st2 in (200, 206) and secs2 > SLOW_THRESHOLD_S:
+            page["slow_confirmed"] = "yes"
+            iss.append(f"slow ({page['response_sec']}s + "
+                       f"{page['response_sec_2']}s, dubar mepe)")
     if not page["og_title"]:
         iss.append("og:title missing")
-    if not types:
+    if not types and not listing:
         iss.append("schema (JSON-LD) nai")
-    iss += schema_issues
+    if not listing:
+        iss += schema_issues
     if not meta.get("viewport"):
         iss.append("viewport meta nai (mobile)")
     if not parser.lang:
@@ -938,20 +985,85 @@ def similarity_pairs(pages, threshold=0.30):
     return _indexed_similar_pairs(items, threshold, "similarity")
 
 
-def title_cannibalization(pages):
-    """Title/H1 pray-eki jora = live cannibalization risk.
+CANNIB_DETAILS = {}   # (url_a, url_b) -> content shingle similarity
 
-    Listing page (homepage/tag/author/pagination) bad: sudhu asol
-    post page gulor moddhe cannibalization dhora hobe.
+
+def title_cannibalization(pages):
+    """Live cannibalization risk jora (2026-12-25 stricter niyom).
+
+    Sudhu title/H1 millei hobe na: programmatic site-e color-variant
+    title ("Black Dress" vs "Navy Dress") mile, kintu intent alada -
+    false alarm hoto. Ekhon lagbe DUTOI:
+      title/H1 token Jaccard >= 0.8  AND
+      content shingle Jaccard >= 0.15 (boilerplate bad diye)
+    Ba exact eki normalized title (tokhon content na mille-o flag).
+    Content khub chhoto (<20 shingle) hole proman nai bole sudhu
+    exact-title jora-i flag hoy. Listing page bad.
+    Returns [(title_similarity, url_a, url_b), ...] ager motoi;
+    content similarity CANNIB_DETAILS-e thake report-er jonno.
     """
     def tokens(s):
         return {w for w in re.findall(r"[a-z0-9]+", s.lower())
                 if w not in STOPWORDS}
+
+    def norm_title(s):
+        return " ".join(re.findall(r"[a-z0-9]+", s.lower()))
+
+    content_pages = [p for p in pages if p["status"] == 200 and p["title"]
+                     and not is_listing_page(p["url"])]
     items = [(p["url"], tokens(p["title"] + " " + p["h1"]))
-             for p in pages if p["status"] == 200 and p["title"]
-             and not is_listing_page(p["url"])]
-    # Phase 3: token inverted index, threshold 0.8-e prefix khub chhoto
-    return _indexed_similar_pairs(items, 0.8, "cannibalization")
+             for p in content_pages]
+    candidates = _indexed_similar_pairs(
+        items, CANNIB_TITLE_THRESHOLD, "cannibalization")
+    # Exact eki title: token set khali/chhoto hole index-e nao aste
+    # pare, tai alada kore dhora.
+    by_title = defaultdict(list)
+    for p in content_pages:
+        nt = norm_title(p["title"])
+        if nt:
+            by_title[nt].append(p["url"])
+    exact_pairs = set()
+    for urls in by_title.values():
+        for i in range(len(urls)):
+            for j in range(i + 1, len(urls)):
+                exact_pairs.add(tuple(sorted((urls[i], urls[j]))))
+    cand = {(a, b): s for s, a, b in candidates}
+    for a, b in exact_pairs:
+        cand.setdefault((a, b), 1.0)
+        cand.setdefault((b, a), 1.0)
+    if not cand:
+        CANNIB_DETAILS.clear()
+        return []
+    # Content shingle set (similarity_pairs-er moto boilerplate bad)
+    sets = {p["url"]: shingles(p.get("_text", ""))
+            for p in content_pages}
+    df = Counter()
+    for s in sets.values():
+        df.update(s)
+    limit = max(3, int(len(sets) * 0.3))
+    sets = {u: {x for x in s if df[x] <= limit}
+            for u, s in sets.items()}
+    CANNIB_DETAILS.clear()
+    out = []
+    seen = set()
+    for (a, b), title_sim in cand.items():
+        key = tuple(sorted((a, b)))
+        if key in seen:
+            continue
+        seen.add(key)
+        sa, sb = sets.get(a, set()), sets.get(b, set())
+        if len(sa) >= 20 and len(sb) >= 20:
+            union = len(sa) + len(sb) - len(sa & sb)
+            content_sim = len(sa & sb) / union if union else 0
+        else:
+            content_sim = None   # proman deyar moto content nai
+        CANNIB_DETAILS[key] = (round(content_sim, 3)
+                               if content_sim is not None else "")
+        if key in exact_pairs or (
+                content_sim is not None
+                and content_sim >= CANNIB_CONTENT_THRESHOLD):
+            out.append((title_sim, a, b))
+    return sorted(out, reverse=True)
 
 
 def link_graph(pages, site_root):
@@ -995,9 +1107,44 @@ def link_graph(pages, site_root):
     return orphans, outgoing
 
 
-def hub_analysis(pages, outgoing):
+STATIC_SLUGS = {"about", "about-us", "contact", "contact-us",
+                "privacy", "privacy-policy", "terms", "terms-of-service",
+                "disclaimer", "cookie-policy", "sitemap", "search"}
+
+
+def _parse_lastmod(value):
+    """Sitemap lastmod -> aware datetime ba None."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            dt = datetime.strptime(str(value).strip()[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def hub_analysis(pages, outgoing, lastmod=None, now=None):
     """Pillar/hub auto-detect: body theke onek internal link jay emon page.
-    Cluster->pillar backlink + bridge-link (3+) check."""
+    Cluster->pillar backlink + bridge-link (3+) check.
+
+    Weak bridge scope (2026-12-25 fix): 3/3 niyom sudhu asol
+    cluster/content post-er jonno. Bad jay: hub/pillar nije
+    (25+ outgoing), hub-like page (15+ body internal link - generic
+    hub slug/title pattern-er bodle link achoron diye dhora, tai
+    jekono site-e kaj kore), listing page (tag/category/author/
+    homepage/search/pagination), static page (about/contact/
+    privacy...), ar sitemap lastmod onujayi 2 diner kom boyosi
+    notun post (bridge link bosanor somoy pay ni; lastmod
+    modification date bole lomba window dile daily edit kora
+    purono post-o bad jeto, tai matro 2 din).
+    Returns (hub_rows, weak_bridge, excluded_stats)."""
+    lastmod = lastmod or {}
+    now = now or datetime.now(timezone.utc)
     by_norm = {norm_url(p["url"]): p for p in pages}
     hubs = [p for p in pages if p["status"] == 200
             and len(outgoing.get(norm_url(p["url"]), ())) >= 25]
@@ -1011,13 +1158,35 @@ def hub_analysis(pages, outgoing):
             "links_to_pages": len(linked),
             "bold_future_anchors": len(bold),
             "bold_examples": " | ".join(bold[:5])})
+    excluded = {"hub": 0, "hub_like": 0, "listing": 0,
+                "static": 0, "new_post": 0, "checked": 0}
     weak_bridge = []
     if hubs:
         for p in pages:
             u = norm_url(p["url"])
-            if p["status"] != 200 or u in hub_norms:
+            if p["status"] != 200:
+                continue
+            if u in hub_norms:
+                excluded["hub"] += 1
+                continue
+            if is_listing_page(p["url"]):
+                excluded["listing"] += 1
+                continue
+            slug = urllib.parse.urlparse(p["url"]).path.strip("/").lower()
+            if slug in STATIC_SLUGS:
+                excluded["static"] += 1
                 continue
             body_targets = {norm_url(x) for x, _ in p["_anchors"]}
+            if len(body_targets & set(by_norm)) >= 15:
+                excluded["hub_like"] += 1
+                continue
+            mod = _parse_lastmod(lastmod.get(p["url"])
+                                 or lastmod.get(u))
+            if mod and (now - mod) < timedelta(
+                    days=WEAK_BRIDGE_NEW_DAYS):
+                excluded["new_post"] += 1
+                continue
+            excluded["checked"] += 1
             to_hub = len(body_targets & hub_norms)
             to_posts = len([t for t in body_targets & set(by_norm)
                             if t not in hub_norms and t != u])
@@ -1027,7 +1196,7 @@ def hub_analysis(pages, outgoing):
                     "links_to_other_posts": to_posts,
                     "problem": ("pillar backlink nai" if to_hub == 0 else
                                 "bridge/sibling link kom (3/3 niyom)")})
-    return hub_rows, weak_bridge
+    return hub_rows, weak_bridge, excluded
 
 
 def link_suggestions(pages, pairs, outgoing):
@@ -1372,13 +1541,23 @@ def health_score(pages, broken_internal, sim_pairs, orphans,
             ("title/meta missing",
              lambda p: not p["title"] or not p["_meta_desc"], 8,
              ["title missing", "meta description missing"]),
-            ("thin content", lambda p: 0 < p["word_count"] < 300, 8,
+            # Listing page-e thin/alt/schema dosh na (2026-12-25):
+            # health thekeo kata hobe na.
+            ("thin content",
+             lambda p: 0 < p["word_count"] < 300
+             and not is_listing_page(p["url"]), 8,
              ["thin content"]),
-            ("alt missing", lambda p: p["images_no_alt"] > 0, 5,
+            ("alt missing",
+             lambda p: p["images_no_alt"] > 0
+             and not is_listing_page(p["url"]), 5,
              ["image alt missing/empty"]),
-            ("schema nai", lambda p: not p["schema_types"], 5,
+            ("schema nai",
+             lambda p: not p["schema_types"]
+             and not is_listing_page(p["url"]), 5,
              ["schema (JSON-LD) nai"]),
-            ("slow page", lambda p: p["response_sec"] > 2.5, 5, ["slow"]),
+            # Slow: dubar mepe confirm holei (response_sec_2-o beshi)
+            ("slow page",
+             lambda p: p.get("slow_confirmed") == "yes", 5, ["slow"]),
             ("heading hierarchy skip",
              lambda p: "heading hierarchy" in p["issues"], 3,
              ["heading hierarchy skip"]),
@@ -1415,6 +1594,12 @@ def health_score(pages, broken_internal, sim_pairs, orphans,
     if rules and match_ignore(rules, "all-pages", "", "duplicate title"):
         dup_groups = 0
     deduct(min(8, 2 * dup_groups), "duplicate title group")
+    listing_n = sum(1 for p in pages if p["status"] == 200
+                    and is_listing_page(p["url"]))
+    if listing_n:
+        notes.append(f"-0.0 {listing_n} listing page (tag/category/"
+                     "author/homepage) thin/alt/schema check theke "
+                     "bad - ogulo dosh na")
     return max(0, round(score)), notes
 
 
@@ -1705,7 +1890,7 @@ def _page_action(issue, url):
                 "protection crawler atkacche - gentle mode-e abar audit "
                 "koro, protection rule-e crawler allow koro")
     if low.startswith("http") or "fetch failed" in low:
-        return f"Page ta live koro ba sitemap/internal link theke soraw: {url}"
+        return "Page ta live koro ba sitemap/internal link theke soraw"
     if "noindex" in low:
         return "NOINDEX soraw (index howa uchit hole) ba sitemap theke bad daw"
     if "canonical" in low:
@@ -1755,64 +1940,109 @@ def _page_action(issue, url):
     return f"Fix koro: {issue}"
 
 
+def _issue_group_key(issue):
+    """Issue text -> group key: number/parenthetical bad, jate eki
+    somossa sob page-e ek group-e pore (title long (64) = title long)."""
+    norm = re.sub(r"\(.*?\)", "", str(issue)).lower()
+    norm = re.sub(r"\d+", "#", norm)
+    return " ".join(norm.split()).strip(" :;")
+
+
 def build_fix_queue(pages, broken_internal, broken_external, orphans,
                     sim_pairs, cannib, weak_bridge, mismatch, image_rows,
                     suggestions, hub_rows):
-    """Impact onujayi sajano exact fix list. Prothom 10 = ajker fix."""
+    """Impact onujayi sajano GROUPED fix list (2026-12-25 fix).
+
+    Age eki somossa proti page-e alada row hoto (colorofshoes-e
+    6,186 row) - bhoi dekhano sonkhya, kajer list na. Ekhon eki
+    issue type ek row: "ei somossa N page-e", example page +
+    puro page list (all_pages, CSV/Excel-e full). Queue count =
+    grouped action. Broken link / cannibalization / similar jora
+    prottekta alada target bole alada row-i thake.
+    Prothom 10 = ajker fix. History snapshot-er issue key ager
+    motoi per-page records theke hoy, tai tulona bhangbe na.
+    """
     queue = []
 
     def add(impact, group, page, action, target="", anchor="",
-            effort="quick", weight=0):
+            effort="quick", weight=0, key=None):
         queue.append({"impact": impact, "group": group, "page": page,
                       "action": action, "target_page": target,
                       "suggested_anchor": anchor, "effort": effort,
-                      "_weight": weight})
+                      "_weight": weight,
+                      "_key": key or (group, _issue_group_key(action))})
 
     for r in broken_internal:
         add(100, "Broken internal link", r["example_page"],
             f"Vanga link fix/soraw: {r['broken_url']} "
             f"(HTTP {r['status']}, {r['linked_from_count']} page theke "
             "link kora)", target=r["broken_url"],
-            weight=r["linked_from_count"])
+            weight=r["linked_from_count"],
+            key=("Broken internal link", r["broken_url"]))
     for r in mismatch:
         if "bot-protection" in r["problem"]:
             add(30, "Sitemap mismatch", r["url"],
-                f"{r['problem']} - page thik thakte pare, gentle "
-                "mode-e recheck koro")
+                "Sitemap-e ache kintu bot-protection-e atkeche - page "
+                "thik thakte pare, gentle mode-e recheck koro",
+                key=("Sitemap mismatch", "bot-protection"))
             continue
         impact = 95 if "HTTP" in r["problem"] else 85
         add(impact, "Sitemap mismatch", r["url"],
-            f"{r['problem']} - page live koro ba sitemap theke soraw")
+            f"{r['problem']} - page live koro ba sitemap theke soraw",
+            key=("Sitemap mismatch", _issue_group_key(r["problem"])))
     for s, a, b in cannib:
         add(85, "Cannibalization", a,
-            f"Title/H1 pray-ek ({s}): duto page-er intent alada koro "
-            f"ba merge koro. Onno page: {b}", target=b, effort="medium")
+            f"Title/H1 pray-ek ({s}) + content-o mile: duto page-er "
+            f"intent alada koro ba merge koro. Onno page: {b}",
+            target=b, effort="medium",
+            key=("Cannibalization", a, b))
     for r in broken_external:
         add(80, "Broken external link", r["example_page"],
             f"Bairer vanga link bodlaw/soraw: {r['broken_url']} "
             f"(HTTP {r['status']})", target=r["broken_url"],
-            weight=r["linked_from_count"])
+            weight=r["linked_from_count"],
+            key=("Broken external link", r["broken_url"]))
     for p in orphans:
         add(70, "Orphan page", p["url"],
             "Related post/pillar theke internal link daw "
-            "(keu link kore na)", effort="medium")
+            "(keu link kore na)", effort="medium",
+            key=("Orphan page", "orphan"))
     for s, a, b in sim_pairs:
         add(65, "Similar content", a,
             f"Content {int(s * 100)}% eki rokom: alada angle-e rewrite "
-            f"ba merge koro. Onno page: {b}", target=b, effort="medium")
+            f"ba merge koro. Onno page: {b}", target=b, effort="medium",
+            key=("Similar content", a, b))
+    mismatch_urls = {m["url"] for m in mismatch}
     for p in pages:
         for issue in filter(None, p["issues"].split("; ")):
             if (issue.startswith("HTTP") or
                     issue.startswith("BOT-PROTECTION")) and \
-                    any(m["url"] == p["url"] for m in mismatch):
+                    p["url"] in mismatch_urls:
                 continue  # sitemap mismatch hisebe upore ache
             impact = next((v for k, v in IMPACT_OVERRIDES
                            if issue.startswith(k) or k in issue),
                           issue_weight(issue) * 8)
             effort = "medium" if any(k in issue for k in MEDIUM_EFFORT) \
                 else "quick"
-            add(impact, "Page issue", p["url"], _page_action(issue, p["url"]),
-                effort=effort)
+            # Eki kajer alada naam ek group-e: page-issue alt ar
+            # image-issue alt ek-i kaj; title long/short-o ek kaj.
+            low = issue.lower()
+            if "image alt" in low:
+                add(impact, "Image", p["url"],
+                    _page_action(issue, p["url"]), effort=effort,
+                    key=("Image", "alt nai"))
+            elif low.startswith(("title long", "title short")):
+                add(impact, "Page issue", p["url"],
+                    _page_action(issue, p["url"]), effort=effort,
+                    key=("Page issue", "title length"))
+            elif low.startswith(("meta long", "meta short")):
+                add(impact, "Page issue", p["url"],
+                    _page_action(issue, p["url"]), effort=effort,
+                    key=("Page issue", "meta length"))
+            else:
+                add(impact, "Page issue", p["url"],
+                    _page_action(issue, p["url"]), effort=effort,
+                    key=("Page issue", _issue_group_key(issue)))
     sugg_by_from = {}
     for s in suggestions:
         sugg_by_from.setdefault(s["from_page"], s)
@@ -1827,37 +2057,75 @@ def build_fix_queue(pages, broken_internal, broken_external, orphans,
             anchor = (top_hub["title"] or "pillar guide")[:80]
         else:
             target, anchor = "", ""
-        action = (f"Internal link daw ({r['problem']}): {r['url']} -> "
-                  f"{target or 'related sibling/pillar post'}"
+        action = (f"Internal link daw ({r['problem']}): "
+                  f"related sibling/pillar post-e link koro"
+                  + (f", jemon {target}" if target else "")
                   + (f", anchor: '{anchor}'" if anchor else ""))
         add(35, "Weak bridge link", r["url"], action, target=target,
-            anchor=anchor)
+            anchor=anchor,
+            key=("Weak bridge link", _issue_group_key(r["problem"])))
     for r in image_rows:
         for prob in r["problems"].split("; "):
             if "vanga chobi" in prob:
                 add(70, "Image", r["page"],
-                    f"Vanga chobi bodlaw: {r['image']}", target=r["image"])
+                    f"Vanga chobi bodlaw: {r['image']}",
+                    target=r["image"], key=("Image", "vanga chobi"))
             elif "alt nai" in prob:
                 add(35, "Image", r["page"],
-                    f"Alt text likho: {r['image']}", target=r["image"])
+                    "Chobir alt text likho (chobite ja ache, color-soho)",
+                    target=r["image"], key=("Image", "alt nai"))
             elif "boro chobi" in prob or "200KB" in prob:
                 add(30, "Image", r["page"],
-                    f"Chobi compress koro ({prob}): {r['image']}",
-                    target=r["image"], effort="medium")
+                    "Chobi compress koro (200KB-er niche ano)",
+                    target=r["image"], effort="medium",
+                    key=("Image", "boro chobi"))
             elif "WebP na" in prob:
                 add(20, "Image", r["page"],
-                    f"WebP version daw: {r['image']}", target=r["image"],
-                    effort="medium")
-    queue.sort(key=lambda r: (-r["impact"], -r["_weight"], r["page"]))
-    rows = []
-    for i, r in enumerate(queue, 1):
-        rows.append({"rank": i, "today_top10": "yes" if i <= 10 else "",
-                     "impact": r["impact"], "group": r["group"],
-                     "page": r["page"], "action": r["action"],
-                     "target_page": r["target_page"],
-                     "suggested_anchor": r["suggested_anchor"],
-                     "effort": r["effort"]})
-    return rows
+                    "WebP version daw (size kombe, speed barbe)",
+                    target=r["image"], effort="medium",
+                    key=("Image", "webp na"))
+    # ---- grouping: eki key = ek row, page list miliye
+    grouped = {}
+    for r in queue:
+        g = grouped.get(r["_key"])
+        if g is None:
+            g = grouped[r["_key"]] = {
+                "impact": r["impact"], "group": r["group"],
+                "action": r["action"], "effort": r["effort"],
+                "target_page": r["target_page"],
+                "suggested_anchor": r["suggested_anchor"],
+                "_weight": r["_weight"], "_pages": []}
+        g["impact"] = max(g["impact"], r["impact"])
+        g["_weight"] += r["_weight"]
+        if r["page"] not in g["_pages"]:
+            g["_pages"].append(r["page"])
+        if not g["target_page"] and r["target_page"]:
+            g["target_page"] = r["target_page"]
+            g["suggested_anchor"] = r["suggested_anchor"]
+    rows = list(grouped.values())
+    for g in rows:
+        g["_pages"].sort()
+        g["pages_affected"] = len(g["_pages"])
+        # Beshi page-e hole weight-e egiye thakuk, kintu impact-i age
+        g["_sort_weight"] = g["_weight"] + g["pages_affected"]
+    rows.sort(key=lambda r: (-r["impact"], -r["_sort_weight"],
+                             r["_pages"][0] if r["_pages"] else ""))
+    out = []
+    for i, g in enumerate(rows, 1):
+        n = g["pages_affected"]
+        action = (f"Ei somossa {n} page-e: {g['action']}"
+                  if n > 1 else g["action"])
+        out.append({"rank": i, "today_top10": "yes" if i <= 10 else "",
+                    "impact": g["impact"], "group": g["group"],
+                    "pages_affected": n,
+                    "page": g["_pages"][0] if g["_pages"] else "",
+                    "example_pages": " | ".join(g["_pages"][:5]),
+                    "action": action,
+                    "target_page": g["target_page"],
+                    "suggested_anchor": g["suggested_anchor"],
+                    "effort": g["effort"],
+                    "all_pages": " | ".join(g["_pages"])})
+    return out
 
 
 # ------------------------------------------------- chunk crawl (Phase 2)
@@ -1969,7 +2237,7 @@ def _load_chunk(path):
 
 
 def _chunked_crawl(args, site, host, urls, sitemap_urls, robots_issues,
-                   ai_bots, workers):
+                   ai_bots, workers, lastmod=None):
     """Chunk-e chunk-e crawl + save, resume support. Sob chunk shesh
     hole sob page ekshathe ferot dey - global analysis combine step-e
     ekbar-i hoy, tai orphan/similarity/hub hisab puro site-er."""
@@ -1996,6 +2264,7 @@ def _chunked_crawl(args, site, host, urls, sitemap_urls, robots_issues,
         chunk_dir.mkdir(parents=True, exist_ok=True)
         manifest = {"site": site, "host": host, "urls": urls,
                     "sitemap_urls": sitemap_urls,
+                    "lastmod": lastmod or {},
                     "robots_issues": robots_issues, "ai_bots": ai_bots,
                     "chunk_size": chunk_size,
                     "created": datetime.now().isoformat(timespec="seconds")}
@@ -2037,6 +2306,61 @@ def _chunked_crawl(args, site, host, urls, sitemap_urls, robots_issues,
     return pages, chunk_dir
 
 
+def _normalize_old_records(pages):
+    """Purono checkpoint record-e notun niyom bosao (analyze-e live
+    check charai): listing page-er thin/alt/schema issue ar ekbar-
+    mapa slow issue soriye dey, jate purono checkpoint resume-eo
+    false result na ashe. Fresh record-e egulo age thekei nai."""
+    for p in pages:
+        p.setdefault("response_sec_2", "")
+        p.setdefault("slow_confirmed", "")
+        p.setdefault("bot_blocked", "")
+        listing = is_listing_page(p["url"])
+        kept = []
+        for issue in filter(None, p.get("issues", "").split("; ")):
+            low = issue.lower()
+            if listing and (low.startswith("thin content")
+                            or "image alt missing" in low
+                            or low.startswith("schema")
+                            or "schema te" in low):
+                continue
+            if low.startswith("slow") and p.get("slow_confirmed") != "yes":
+                continue
+            kept.append(issue)
+        p["issues"] = "; ".join(kept)
+
+
+def provenance_violations(pages, host, crawl_urls, weak_bridge,
+                          mismatch, orphans, broken_internal):
+    """Report-e jawa prottek URL audited host-er kina jachai
+    (seed/demo data dhuke gele ekhane dhora porbe - tool bug).
+    Page row obosshoi crawl set-e thakte hobe; weak/mismatch/
+    orphan/broken-internal URL obosshoi nijer host-er hobe
+    (broken external + chobi CDN iccha korei bairer, bad).
+    Returns violation list; caller report-e TOOL BUG note diye
+    bairer row gulo fele dey."""
+    crawl_norms = {norm_url(u) for u in crawl_urls}
+    violations = []
+
+    def host_of(u):
+        return urllib.parse.urlparse(u).netloc.lower()
+
+    for p in pages:
+        if host_of(p["url"]) != host:
+            violations.append(f"page row bairer host: {p['url']}")
+        elif crawl_norms and norm_url(p["url"]) not in crawl_norms:
+            violations.append(f"page row crawl set-e nai: {p['url']}")
+    for label, rows, key in (
+            ("weak-bridge", weak_bridge, "url"),
+            ("sitemap-mismatch", mismatch, "url"),
+            ("orphan", orphans, "url"),
+            ("broken-internal", broken_internal, "broken_url")):
+        for r in rows:
+            if host_of(r[key]) != host:
+                violations.append(f"{label} row bairer host: {r[key]}")
+    return violations
+
+
 def run_audit(args):
     with _RETRY_LOCK:
         RETRY_STATS.update(retries=0, recovered=0)
@@ -2061,6 +2385,7 @@ def run_audit(args):
         sitemap_urls = resume_manifest["sitemap_urls"]
         robots_issues = resume_manifest["robots_issues"]
         ai_bots = resume_manifest["ai_bots"]
+        lastmod = resume_manifest.get("lastmod") or {}
         print(f"[Step 1/6] Resume mode: {site} "
               f"({len(urls)} page, manifest theke)", flush=True)
     elif args.url:
@@ -2099,7 +2424,7 @@ def run_audit(args):
     if getattr(args, "chunk_size", 0) and not args.url:
         pages, chunk_dir = _chunked_crawl(
             args, site, host, urls, sitemap_urls, robots_issues,
-            ai_bots, workers)
+            ai_bots, workers, lastmod=lastmod)
         urls = [p["url"] for p in pages]
     else:
         pages = _crawl_pages(urls, host, workers, args.delay)
@@ -2114,6 +2439,7 @@ def run_audit(args):
                                 "thakte pare)")
         else:
             pg.setdefault("bot_blocked", "")
+    _normalize_old_records(pages)
     # Recheck pass: resume/analyze path-e na (browser dashboard nije
     # chunk-e recheck kore; analyze-e live crawl timeout loop banabe).
     if not resume_manifest and not args.url:
@@ -2162,7 +2488,8 @@ def run_audit(args):
                     problems.append(f"boro chobi {size // 1024}KB")
                 elif size > 200_000:
                     problems.append(f"chobi {size // 1024}KB (200KB+)")
-                if not (img["alt"] or "").strip():
+                if not (img["alt"] or "").strip() and \
+                        not is_listing_page(p["url"]):
                     problems.append("alt nai")
                 if size > 50_000 and not img["src"].split("?")[0].lower().endswith((".webp", ".avif", ".svg")):
                     problems.append("WebP na")
@@ -2176,8 +2503,9 @@ def run_audit(args):
     orphans, outgoing = link_graph(pages, site_root)
     sim_pairs = similarity_pairs(pages) if len(pages) > 2 else []
     cannib = title_cannibalization(pages)
-    hub_rows, weak_bridge = hub_analysis(pages, outgoing)
-    title_pairs = [(s, a, b) for s, a, b in title_cannibalization(pages)]
+    hub_rows, weak_bridge, bridge_excluded = hub_analysis(
+        pages, outgoing, lastmod=lastmod)
+    title_pairs = list(cannib)
     suggestions = link_suggestions(pages, sim_pairs + title_pairs, outgoing)
     kw_rows = keyword_coverage(pages, args.keywords) if args.keywords else []
 
@@ -2216,6 +2544,22 @@ def run_audit(args):
             sec_notes.append("X-Frame-Options/CSP nai (clickjacking protection)")
     ssl_days = ssl_expiry(host)
 
+    # Provenance guard: report-er URL audited host/crawl set-er
+    # baire hole tool bug (seed/demo data) - row fele diye note.
+    provenance_bad = provenance_violations(
+        pages, host, urls, weak_bridge, mismatch, orphans,
+        broken_internal)
+    if provenance_bad:
+        def _own(u):
+            return urllib.parse.urlparse(u).netloc.lower() == host
+        weak_bridge = [r for r in weak_bridge if _own(r["url"])]
+        mismatch = [r for r in mismatch if _own(r["url"])]
+        orphans = [p for p in orphans if _own(p["url"])]
+        broken_internal = [r for r in broken_internal
+                           if _own(r["broken_url"])]
+        print(f"TOOL BUG provenance: {len(provenance_bad)} row "
+              "audited host/crawl set-er baire, report theke bad "
+              f"diyechi: {provenance_bad[:5]}", flush=True)
     # ---- Top 3: ignore filter (score/count-er age), tarpor score
     (ignored_rows, broken_internal, broken_external, orphans, sim_pairs,
      cannib, weak_bridge, mismatch, image_rows, sec_notes,
@@ -2290,7 +2634,10 @@ def run_audit(args):
               [{"similarity": s, "page_a": a, "page_b": b}
                for s, a, b in sim_pairs])
     write_csv(outdir / "cannibalization_pairs.csv",
-              [{"title_similarity": s, "page_a": a, "page_b": b}
+              [{"title_similarity": s,
+                "content_similarity": CANNIB_DETAILS.get(
+                    tuple(sorted((a, b))), ""),
+                "page_a": a, "page_b": b}
                for s, a, b in cannib])
     write_csv(outdir / "link_suggestions.csv", suggestions)
     write_csv(outdir / "image_issues.csv", image_rows)
@@ -2299,8 +2646,10 @@ def run_audit(args):
     write_csv(outdir / "sitemap_mismatch.csv", mismatch)
     write_csv(outdir / "keyword_coverage.csv", kw_rows)
     write_csv(outdir / "fix_queue.csv", fix_queue,
-              ["rank", "today_top10", "impact", "group", "page", "action",
-               "target_page", "suggested_anchor", "effort"])
+              ["rank", "today_top10", "impact", "group",
+               "pages_affected", "page", "example_pages", "action",
+               "target_page", "suggested_anchor", "effort",
+               "all_pages"])
     write_csv(outdir / "ignored_issues.csv", ignored_rows,
               ["section", "url", "issue", "matched_rule", "reason"])
     write_csv(outdir / "history_compare.csv", history_rows,
@@ -2334,8 +2683,9 @@ def run_audit(args):
         *[f"  [{r['priority_score']:>4}] {r['issue']} - {r['pages_affected']} page"
           for r in priority[:12]],
         "",
-        f"FIX QUEUE: mot {len(fix_queue)} kaj, impact onujayi sajano. "
-        "AJKER TOP 10:",
+        f"FIX QUEUE: mot {len(fix_queue)} kaj (grouped action, "
+        f"{sum(r['pages_affected'] for r in fix_queue)} page-issue "
+        "miliye), impact onujayi sajano. AJKER TOP 10:",
         *[f"  {r['rank']}. [impact {r['impact']}, {r['effort']}] "
           f"{r['page']} - {r['action']}" for r in fix_queue[:10]],
         "",
@@ -2364,8 +2714,15 @@ def run_audit(args):
          "BOT-PROTECTION: kono page atka pore ni"),
         f"Orphan page: {len(orphans)} | Duplicate title group: {dup_titles}",
         f"Similar content jora (30%+): {len(sim_pairs)} | "
-        f"Cannibalization risk jora: {len(cannib)}",
-        f"Hub/pillar page: {len(hub_rows)} | Weak bridge-link page: {len(weak_bridge)}",
+        f"Cannibalization risk jora: {len(cannib)} "
+        "(title 0.8+ ebong content 0.15+ mille, ba exact eki title)",
+        f"Hub/pillar page: {len(hub_rows)} | Weak bridge-link page: "
+        f"{len(weak_bridge)} (check hoyeche {bridge_excluded['checked']} "
+        f"cluster post; bad: hub {bridge_excluded['hub']}, hub-like "
+        f"{bridge_excluded['hub_like']}, listing "
+        f"{bridge_excluded['listing']}, static "
+        f"{bridge_excluded['static']}, notun post (<{WEAK_BRIDGE_NEW_DAYS} din) "
+        f"{bridge_excluded['new_post']})",
         f"Link suggestion: {len(suggestions)} | Chobir somossa: {len(image_rows)}",
         f"Sitemap mismatch: {len(mismatch)}",
     ]
@@ -2503,7 +2860,13 @@ def run_audit(args):
     notes += [f"Security: {i}" for i in sec_notes]
     if ssl_days is not None:
         notes.append(f"SSL certificate meyad baki: {ssl_days} din")
-    notes.append(f"Fix queue: {len(fix_queue)} kaj (prothom 10 = ajker fix)")
+    notes.append(f"Fix queue: {len(fix_queue)} grouped kaj "
+                 f"({sum(r['pages_affected'] for r in fix_queue)} "
+                 "page-issue miliye, prothom 10 = ajker fix)")
+    if provenance_bad:
+        notes.append(f"TOOL BUG provenance: {len(provenance_bad)} "
+                     "row audited host/crawl set-er baire chhilo, "
+                     "report theke bad deya hoyeche")
     _blocked_n = sum(1 for p in pages if p["status"] in BLOCKED_STATUSES)
     if _blocked_n:
         notes.append(f"Bot-protection: {_blocked_n} page atkeche "
@@ -2516,7 +2879,14 @@ def run_audit(args):
                  f"new {history_info['new']}, fixed {history_info['fixed']}, "
                  f"unchanged {history_info['unchanged']}")
     notes.append(f"Ignored issue: {len(ignored_rows)} (score/count-e nai)")
-    notes.append(f"Hub/pillar page: {len(hub_rows)} | Weak bridge-link page: {len(weak_bridge)}")
+    notes.append(f"Hub/pillar page: {len(hub_rows)} | Weak bridge-link "
+                 f"page: {len(weak_bridge)} (check "
+                 f"{bridge_excluded['checked']} cluster post, bad: "
+                 f"hub {bridge_excluded['hub']}, hub-like "
+                 f"{bridge_excluded['hub_like']}, listing "
+                 f"{bridge_excluded['listing']}, static "
+                 f"{bridge_excluded['static']}, notun "
+                 f"{bridge_excluded['new_post']})")
     notes.append(f"Link suggestion: {len(suggestions)} | Sitemap mismatch: {len(mismatch)}")
     if kw_rows:
         covered = sum(1 for r in kw_rows if r["coverage"] != "NOT COVERED")
@@ -2535,8 +2905,9 @@ def run_audit(args):
         {"id": "priority", "title": "Priority Fixes",
          "desc": "Age egulo fix koro, score onujayi sajano", "rows": priority},
         {"id": "fix-queue", "title": "Fix Queue (Top 10 Today)",
-         "desc": "Impact onujayi sajano exact kajer list; prothom 10 "
-                 "(today_top10=yes) ajkei koro, baki pore",
+         "desc": "Grouped kajer list: eki somossa ek row-e "
+                 "(pages_affected + example_pages + all_pages); "
+                 "prothom 10 (today_top10=yes) ajkei koro, baki pore",
          "rows": fix_queue,
          "badge": str(min(10, len(fix_queue))) + " today",
          "empty_title": "Fix queue khali",
@@ -2558,8 +2929,13 @@ def run_audit(args):
          "rows": [{"similarity": s, "page_a": a, "page_b": b}
                   for s, a, b in sim_pairs]},
         {"id": "cannibalization", "title": "Cannibalization Risk",
-         "desc": "Title/H1 pray-eki page jora",
-         "rows": [{"title_similarity": s, "page_a": a, "page_b": b}
+         "desc": "Title/H1 0.8+ ebong content 0.15+ mile emon jora "
+                 "(ba exact eki title); sudhu color-variant title-e "
+                 "flag hoy na",
+         "rows": [{"title_similarity": s,
+                   "content_similarity": CANNIB_DETAILS.get(
+                       tuple(sorted((a, b))), ""),
+                   "page_a": a, "page_b": b}
                   for s, a, b in cannib]},
         {"id": "link-suggestions", "title": "Link Suggestions",
          "desc": "Kothay, ki anchor diye internal link deya uchit",
@@ -2632,6 +3008,9 @@ def run_audit(args):
             "broken_external": len(broken_external),
             "orphans": len(orphans), "sim_pairs": len(sim_pairs),
             "cannib": len(cannib), "fix_queue": len(fix_queue),
+            "weak_bridge": len(weak_bridge),
+            "bridge_excluded": bridge_excluded,
+            "provenance_violations": provenance_bad,
             "ignored": len(ignored_rows), "history": history_info,
             "workers": workers, "retries": RETRY_STATS["retries"],
             "recovered": RETRY_STATS["recovered"]}

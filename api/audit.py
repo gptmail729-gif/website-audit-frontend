@@ -157,15 +157,18 @@ def _unpack_records(req):
 
 # ------------------------------------------------------------------- plan
 def _parse_sitemap_body(body):
-    """(page_urls, sub_sitemap_urls) from one sitemap XML body."""
+    """(page_urls, sub_sitemap_urls, {url: lastmod}) one sitemap body."""
     root = ET.fromstring(body)
     is_index = root.tag.rsplit("}", 1)[-1] == "sitemapindex"
-    pages, subs = [], []
+    pages, subs, lastmod = [], [], {}
     for entry in root:
-        loc = ""
+        loc = mod = ""
         for child in entry:
-            if child.tag.rsplit("}", 1)[-1] == "loc" and child.text:
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag == "loc" and child.text:
                 loc = child.text.strip()
+            elif tag == "lastmod" and child.text:
+                mod = child.text.strip()
         if not loc:
             continue
         if is_index:
@@ -173,7 +176,9 @@ def _parse_sitemap_body(body):
         elif not re.search(r"\.(jpg|jpeg|png|webp|gif|svg|ico)$",
                            loc.split("?")[0], re.I):
             pages.append(loc)
-    return pages, subs
+            if mod:
+                lastmod[loc] = mod
+    return pages, subs, lastmod
 
 
 def _fallback_sitemap(site, robots):
@@ -194,7 +199,7 @@ def _fallback_sitemap(site, robots):
         "/page-sitemap.xml", "/wp-sitemap.xml")]
     # Bot-protection (sgcaptcha 202) is intermittent on some sites:
     # retry the whole candidate set a few rounds with pauses.
-    seen, queue, urls = set(), list(dict.fromkeys(candidates)), []
+    seen, queue, urls, lastmod = set(), list(dict.fromkeys(candidates)), [], {}
     attempts = {}
     while queue and len(seen) < 60:
         sm = queue.pop(0)
@@ -209,27 +214,28 @@ def _fallback_sitemap(site, robots):
             continue
         seen.add(sm)
         try:
-            pages, subs = _parse_sitemap_body(body)
+            pages, subs, mods = _parse_sitemap_body(body)
         except ET.ParseError:
             continue
         urls += pages
+        lastmod.update(mods)
         for sub in subs:  # https-upgrade sub-sitemaps too
             queue.append("https://" + sub.split("://", 1)[-1]
                          if "://" in sub else sub)
-    return list(dict.fromkeys(urls))
+    return list(dict.fromkeys(urls)), lastmod
 
 
 def plan_site(req, emit):
     site = clean_url(req.get("site")).rstrip("/")
     limit = int(req.get("limit") or 0)
     emit({"log": f"[Step 1/6] Website khujchi: {site} (sitemap + robots.txt)"})
-    sitemap_urls, _lastmod, robots = audit_engine.get_sitemap(site)
+    sitemap_urls, lastmod, robots = audit_engine.get_sitemap(site)
     robots_issues, ai_bots = audit_engine.robots_analysis(robots)
     source = "sitemap"
     if len(sitemap_urls) < 2:
         emit({"log": "Sitemap prothom try-te pelam na, https/common "
                      "sitemap path diye abar khujchi..."})
-        sitemap_urls = _fallback_sitemap(site, robots)
+        sitemap_urls, lastmod = _fallback_sitemap(site, robots)
         if len(sitemap_urls) >= 2:
             source = "sitemap-fallback"
     if len(sitemap_urls) < 2:
@@ -247,7 +253,10 @@ def plan_site(req, emit):
     return {"done": True, "mode": "plan", "site": site, "host": host,
             "urls": urls, "total": len(urls),
             "sitemap_urls": sitemap_urls, "robots_issues": robots_issues,
-            "ai_bots": ai_bots, "source": source}
+            "ai_bots": ai_bots, "source": source,
+            # lastmod: weak-bridge notun-post (<14 din) bad deyar jonno;
+            # checkpoint-e plan soho save hoy, analyze manifest-e jay.
+            "lastmod": {u: lastmod[u] for u in urls if u in lastmod}}
 
 
 # ------------------------------------------------------------- crawl chunk
@@ -559,6 +568,7 @@ def analyze(req, emit):
         chunk_dir.mkdir()
         manifest = {"site": site, "host": host, "urls": urls,
                     "sitemap_urls": plan.get("sitemap_urls") or urls,
+                    "lastmod": plan.get("lastmod") or {},
                     "robots_issues": plan.get("robots_issues") or [],
                     "ai_bots": plan.get("ai_bots") or [],
                     "chunk_size": chunk_size}
