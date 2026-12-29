@@ -1413,13 +1413,14 @@ outline:3px solid #38bdf8;outline-offset:2px}}
 .sidebar{{width:256px;flex:0 0 256px;background:var(--sidebar);
 border-right:1px solid var(--line);padding:20px 14px;position:sticky;
 top:0;height:100vh;overflow-y:auto;scrollbar-width:thin}}
-.brand-row{{display:flex;align-items:center;justify-content:space-between;gap:10px}}
-.brand{{font-size:19px;font-weight:800;padding:4px 10px 2px;
+.brand-row{{display:flex;align-items:center;justify-content:space-between;gap:6px;
+flex-wrap:wrap;position:relative;z-index:30;padding:0 2px}}
+.brand{{font-size:17px;font-weight:800;padding:4px 2px 2px;min-width:0;
 background:linear-gradient(90deg,#818cf8,#38bdf8);-webkit-background-clip:text;
 background-clip:text;color:transparent;white-space:nowrap}}
-.theme-btn{{flex:0 0 auto;background:var(--card);color:var(--text);
-border:1px solid var(--line);border-radius:999px;padding:7px 12px;
-font:inherit;font-size:13px;font-weight:700;cursor:pointer;white-space:nowrap}}
+.theme-btn{{flex:0 0 auto;position:relative;z-index:31;background:var(--card);color:var(--text);
+border:1px solid var(--line);border-radius:999px;padding:6px 10px;margin-left:auto;
+font:inherit;font-size:12.5px;font-weight:700;cursor:pointer;white-space:nowrap}}
 .theme-btn:hover{{border-color:#6366f1}}
 .brand-sub{{color:var(--muted);font-size:12px;padding:0 10px 16px;
 overflow-wrap:anywhere}}
@@ -1438,8 +1439,7 @@ font-weight:700;padding:2px 8px;border-radius:999px;white-space:nowrap}}
 .main{{flex:1 1 auto;min-width:0;padding:26px;max-width:1220px;
 margin:0 auto;width:100%}}
 .panel{{display:none;min-width:0}}
-.panel.active{{display:block;animation:fade .32s ease}}
-@keyframes fade{{from{{opacity:0;transform:translateY(10px)}}to{{opacity:1;transform:none}}}}
+.panel.active{{display:block}}
 .hero{{display:flex;gap:28px;align-items:center;flex-wrap:wrap;color:#fff;
 background:linear-gradient(135deg,#4f46e5,#7c3aed 55%,#0ea5e9);
 border-radius:24px;padding:30px 34px;box-shadow:0 24px 60px rgba(79,70,229,.35)}}
